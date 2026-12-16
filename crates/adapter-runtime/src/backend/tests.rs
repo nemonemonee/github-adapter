@@ -215,7 +215,7 @@ async fn terminal_framing_and_output_budgets_are_checked_before_retaining_histor
             .retain_event(
                 &payload,
                 &prepared,
-                &mut event,
+                event,
                 &mut OutputBudget::default(),
                 &context
             )
@@ -224,7 +224,7 @@ async fn terminal_framing_and_output_budgets_are_checked_before_retaining_histor
         502
     );
     assert_eq!(backend.history.statistics().unwrap()["entries"], 0);
-    let mut event = SseEvent::json(
+    let event = SseEvent::json(
         "response.completed",
         json!({"type": "response.completed", "response": response("total_budget", "x")}),
     );
@@ -233,11 +233,53 @@ async fn terminal_framing_and_output_budgets_are_checked_before_retaining_histor
     };
     assert_eq!(
         backend
-            .retain_event(&payload, &prepared, &mut event, &mut budget, &context)
+            .retain_event(&payload, &prepared, event, &mut budget, &context)
             .unwrap_err()
             .status,
         502
     );
+    assert_eq!(backend.history.statistics().unwrap()["entries"], 0);
+}
+
+#[tokio::test]
+async fn declined_history_reframes_and_charges_the_actual_store_false_terminal() {
+    let (_fixture, mut backend) = github(vec![model("m", true)], |_, _| {
+        panic!("history framing must not infer")
+    })
+    .await;
+    Arc::get_mut(&mut backend).unwrap().history = ResponseHistory::new(
+        backend.scope.clone(),
+        HistoryLimits {
+            max_bytes: 1,
+            ..HistoryLimits::default()
+        },
+    )
+    .unwrap();
+    let ctx = context();
+    let payload = json!({"model":"m","input":"hello"});
+    let prepared = backend
+        .prepare(&payload, RequestKind::Responses { stream: true }, &ctx)
+        .await
+        .unwrap();
+    let event = SseEvent::json(
+        "response.completed",
+        json!({
+            "type":"response.completed", "response":response("too_large","answer"),
+        }),
+    );
+    let mut budget = OutputBudget::default();
+    let frame = backend
+        .retain_event(&payload, &prepared, event.clone(), &mut budget, &ctx)
+        .unwrap();
+    let decoded = SseDecoder::default().push(&frame.bytes).unwrap();
+    assert_eq!(terminal_value(&decoded[0]).unwrap()["store"], false);
+    assert_eq!(decoded[0], frame.event);
+    assert_eq!(budget.bytes, frame.bytes.len());
+    budget.bytes = adapter_protocol::sse::MAX_SSE_STREAM_BYTES - frame.bytes.len() + 1;
+    let error = backend
+        .retain_event(&payload, &prepared, event, &mut budget, &ctx)
+        .unwrap_err();
+    assert_eq!(error.status, 502);
     assert_eq!(backend.history.statistics().unwrap()["entries"], 0);
 }
 
@@ -904,6 +946,147 @@ async fn cancellation_and_deadlines_interrupt_buffered_native_reads_without_retr
 }
 
 #[tokio::test]
+async fn github_429_survives_stalled_details_and_suppresses_other_clients_without_replay() {
+    let (fixture, backend) = github(vec![model("m", true)], |_, _| {
+        Reply::gated(Vec::new(), b"never sent".to_vec(), Arc::new(Notify::new()))
+            .status(429)
+            .header("Retry-After", "30")
+            .header("X-GitHub-Request-Id", "req_429")
+    })
+    .await;
+    backend.set_encrypted_state_recovery(true);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(crate::server::serve(
+        listener,
+        backend.clone(),
+        crate::server::ServerOptions::default(),
+        shutdown.clone(),
+    ));
+    let mut payload = encrypted_input();
+    payload["stream"] = json!(true);
+    for (path, body) in [
+        ("/v1/responses", payload),
+        (
+            "/chat/completions",
+            json!({"model":"m","messages":[{"role":"user","content":"next"}]}),
+        ),
+        (
+            "/v1/messages",
+            json!({"model":"m","messages":[{"role":"user","content":"next"}],"max_tokens":32}),
+        ),
+    ] {
+        let reply = transport::client(true)
+            .unwrap()
+            .post(format!("{endpoint}{path}"))
+            .timeout(Duration::from_secs(2))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 429);
+        let delay = reply.headers()["Retry-After"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        if path == "/v1/responses" {
+            assert_eq!(delay, 30);
+        } else {
+            assert!((1..=30).contains(&delay));
+        }
+        let error = reply.json::<Value>().await.unwrap();
+        assert_eq!(error["error"]["code"], "rate_limit_exceeded");
+        assert_eq!(error["error"]["type"], "rate_limit_error");
+        if path.ends_with("messages") {
+            assert_eq!(error["type"], "error");
+        }
+    }
+    let failures = backend.health()["response_failures"].clone();
+    assert_eq!(failures.as_array().unwrap().len(), 1);
+    assert_eq!(failures[0]["request_id"], "req_429");
+    assert_eq!(failures[0]["error_code"], "rate_limit_error");
+    assert_eq!(failures[0]["recovery"], "not_attempted");
+    assert_eq!(
+        backend.model_catalog(&context()).await.unwrap()["provider"],
+        "github"
+    );
+    assert_eq!(inference_requests(&fixture).len(), 1);
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_a_stalled_429_body_keeps_the_already_observed_account_limit() {
+    let (fixture, backend) = github(vec![model("m", true)], |_, _| {
+        Reply::gated(Vec::new(), b"never sent".to_vec(), Arc::new(Notify::new()))
+            .status(429)
+            .header("Retry-After", "60")
+    })
+    .await;
+    let Source::Github(auth) = &backend.source else {
+        panic!("expected GitHub")
+    };
+    let ctx = context();
+    let cancellation = ctx.cancellation.clone();
+    let payload = json!({"model":"m","input":"first"});
+    let first = backend.complete_responses(payload.clone(), ctx);
+    tokio::pin!(first);
+    tokio::select! {
+        result = &mut first => panic!("the detail read should still be pending: {result:?}"),
+        _ = async {
+            while auth.cooldown.check().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    cancellation.cancel();
+    assert_eq!(first.await.unwrap_err().status, 499);
+    let next = backend
+        .complete_responses(payload, context())
+        .await
+        .unwrap_err();
+    assert_eq!(next.status, 429);
+    assert_eq!(inference_requests(&fixture).len(), 1);
+}
+
+#[tokio::test]
+async fn malformed_rate_limit_bodies_keep_hints_and_valid_details_are_redacted() {
+    let (fixture, backend) = github(vec![model("m", true)], |request, _| {
+        if request.json()["input"] == "malformed" {
+            Reply::raw(429, "application/json", b"not JSON".to_vec()).header("Retry-After", "0")
+        } else {
+            Reply::json(json!({"error":{"message":"limited fixture-service fixture-oauth"}}))
+                .status(429)
+                .header("Retry-After", "not a delay")
+        }
+    })
+    .await;
+    let first = backend
+        .complete_responses(json!({"model":"m","input":"malformed"}), context())
+        .await
+        .unwrap_err();
+    assert_eq!(first.status, 429);
+    assert_eq!(first.retry_after, Some(0));
+    let second = backend
+        .complete_responses(json!({"model":"m","input":"valid"}), context())
+        .await
+        .unwrap_err();
+    assert_eq!(second.status, 429);
+    assert_eq!(second.retry_after, None);
+    assert_eq!(second.message, "limited [redacted] [redacted]");
+    let third = backend
+        .complete_responses(json!({"model":"m","input":"next"}), context())
+        .await
+        .unwrap_err();
+    assert_eq!(third.retry_after, Some(1));
+    assert_eq!(inference_requests(&fixture).len(), 2);
+}
+
+#[tokio::test]
 async fn rejected_service_tokens_invalidate_once_without_replaying_inference() {
     let exchanges = Arc::new(AtomicUsize::new(0));
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -990,6 +1173,26 @@ async fn wire_body_limits_bound_both_encoded_and_decoded_bytes_and_keep_error_st
 }
 
 #[tokio::test]
+async fn encoded_requests_reject_excessive_depth_and_numbers_before_dispatch() {
+    let (fixture, backend) = github(vec![model("m", true)], |_, _| panic!("must not infer")).await;
+    let mut nested = Value::Null;
+    for _ in 0..adapter_protocol::json::MAX_JSON_DEPTH {
+        nested = Value::Array(vec![nested]);
+    }
+    let number = "9".repeat(adapter_protocol::json::MAX_NUMBER_BYTES + 1);
+    for extension in [nested, Value::Number(number.parse().unwrap())] {
+        let mut payload = json!({"model":"m","input":"test"});
+        payload["extension"] = extension;
+        let error = backend
+            .complete_responses(payload, context())
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 400);
+    }
+    assert!(inference_requests(&fixture).is_empty());
+}
+
+#[tokio::test]
 async fn typed_request_kinds_preserve_native_bridge_chat_and_compaction_dispatch() {
     let (fixture, backend) = github(vec![model("native", true), model("chat", false)], |_, _| {
         panic!("preparation must not infer")
@@ -1028,24 +1231,18 @@ async fn typed_request_kinds_preserve_native_bridge_chat_and_compaction_dispatch
         payload["stream"] = json!(kind != RequestKind::Compaction && !kind.stream());
         let original = payload.clone();
         let prepared = backend.prepare(&payload, kind, &context()).await.unwrap();
+        let outgoing: Value = serde_json::from_slice(&prepared.outgoing.body).unwrap();
         assert_eq!(prepared.native, native, "{kind:?}");
-        assert_eq!(prepared.outgoing["stream"], stream, "{kind:?}");
-        assert_eq!(prepared.outgoing.get("messages").is_some(), !native);
+        assert_eq!(outgoing["stream"], stream, "{kind:?}");
+        assert_eq!(outgoing.get("messages").is_some(), !native);
         if kind == RequestKind::Compaction {
             assert_eq!(
-                prepared.outgoing["input"]
-                    .as_array()
-                    .unwrap()
-                    .last()
-                    .unwrap()["type"],
+                outgoing["input"].as_array().unwrap().last().unwrap()["type"],
                 "compaction_trigger"
             );
         }
         if matches!(kind, RequestKind::Responses { stream: true }) && !native {
-            assert_eq!(
-                prepared.outgoing["stream_options"],
-                json!({"include_usage": true})
-            );
+            assert_eq!(outgoing["stream_options"], json!({"include_usage": true}));
         }
         assert_eq!(payload, original);
     }
@@ -1388,8 +1585,9 @@ async fn codex_image_tools_are_filtered_before_chat_translation() {
         )
         .await
         .unwrap();
-    assert_eq!(prepared.outgoing["tools"], expected);
-    assert_eq!(prepared.outgoing["tool_choice"], "required");
+    let outgoing: Value = serde_json::from_slice(&prepared.outgoing.body).unwrap();
+    assert_eq!(outgoing["tools"], expected);
+    assert_eq!(outgoing["tool_choice"], "required");
     let prepared = backend
         .prepare(
             &json!({
@@ -1404,7 +1602,8 @@ async fn codex_image_tools_are_filtered_before_chat_translation() {
         )
         .await
         .unwrap();
-    assert_eq!(prepared.outgoing["tools"], expected);
+    let outgoing: Value = serde_json::from_slice(&prepared.outgoing.body).unwrap();
+    assert_eq!(outgoing["tools"], expected);
     assert!(inference_requests(&fixture).is_empty());
 }
 

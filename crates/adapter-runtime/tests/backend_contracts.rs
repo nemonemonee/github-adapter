@@ -373,21 +373,21 @@ async fn mai_error_status_and_redirects_do_not_trigger_other_upstreams_or_retrie
                 .status(302)
                 .header("Location", &target_url)
         }
-        "/v1/responses" => Reply::json(json!({"error": {"message": "limited"}})).status(429),
+        "/v1/responses" => Reply::json(json!({"error": {"message": "limited"}}))
+            .status(429)
+            .header("Retry-After", "30"),
         _ => panic!("unexpected request"),
     })
     .await;
     let cache = cache();
     let backend = connect(&fixture, &cache, "").await;
-    for (input, status) in [("redirect", 502), ("limited", 429)] {
-        assert_eq!(
-            backend
-                .complete_responses(json!({"model": "gpt-5.6-sol", "input": input}), context())
-                .await
-                .unwrap_err()
-                .status,
-            status
-        );
+    for (input, status) in [("limited", 429), ("redirect", 502)] {
+        let error = backend
+            .complete_responses(json!({"model": "gpt-5.6-sol", "input": input}), context())
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, status);
+        assert_eq!(error.retry_after, (status == 429).then_some(30));
     }
     assert_eq!(
         fixture

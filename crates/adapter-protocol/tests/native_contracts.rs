@@ -964,6 +964,29 @@ fn native_default_and_custom_budgets_cover_input_output_and_indexes() {
 }
 
 #[test]
+fn native_limits_count_both_the_original_and_rewritten_wire_size() {
+    for (canonical, alias) in [("long\"id", "i"), ("i", "long\"id")] {
+        let first = event(text_delta(0, canonical, "a"));
+        let second = event(text_delta(0, alias, "b"));
+        let first_len = first.to_bytes().unwrap().len();
+        let second_len = second.to_bytes().unwrap().len();
+        let mut stream = NativeStream::with_limits(StreamLimits {
+            max_stream_bytes: first_len + first_len.min(second_len),
+            ..StreamLimits::default()
+        });
+        stream.push(first).unwrap();
+        let error = assert_status(stream.push(second), 502);
+        assert_eq!(stream.finish().unwrap_err(), error);
+    }
+    let untyped = SseEvent::json("", json!({"type":"response.in_progress"}));
+    let mut stream = NativeStream::with_limits(StreamLimits {
+        max_event_bytes: untyped.to_bytes().unwrap().len(),
+        ..StreamLimits::default()
+    });
+    assert_status(stream.push(untyped), 502);
+}
+
+#[test]
 fn usage_preserves_unknown_null_and_exact_reasoning_accounting() {
     assert_eq!(convert_usage(&Value::Null).unwrap(), Value::Null);
     let negative_zero =

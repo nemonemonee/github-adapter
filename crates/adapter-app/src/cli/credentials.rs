@@ -29,11 +29,11 @@ pub(super) fn redact(text: &str, secrets: &[&str]) -> String {
 }
 
 pub(super) fn redact_error(error: AdapterError, secrets: &[&str]) -> AdapterError {
-    AdapterError::new(
-        error.status,
-        redact(&error.code, secrets),
-        redact(&error.message, secrets),
-    )
+    AdapterError {
+        code: redact(&error.code, secrets),
+        message: redact(&error.message, secrets),
+        ..error
+    }
 }
 
 fn override_value<S: Services>(

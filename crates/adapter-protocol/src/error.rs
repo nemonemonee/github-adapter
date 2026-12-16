@@ -5,6 +5,8 @@ pub struct AdapterError {
     pub status: u16,
     pub code: String,
     pub message: String,
+    /// Validated HTTP Retry-After delay in whole seconds.
+    pub retry_after: Option<u64>,
 }
 
 pub type Result<T> = std::result::Result<T, AdapterError>;
@@ -15,6 +17,7 @@ impl AdapterError {
             status,
             code: code.into(),
             message: message.into(),
+            retry_after: None,
         }
     }
 

@@ -187,6 +187,7 @@ impl NativeStream {
         let incoming = event.encoded_len(self.limits.max_event_bytes)?;
         self.received_bytes =
             bounded_total(self.received_bytes, incoming, self.limits.max_stream_bytes)?;
+        let mut remeasure = false;
         if event.kind.is_empty()
             && let Some(kind) = event
                 .data
@@ -195,6 +196,7 @@ impl NativeStream {
                 .and_then(Value::as_str)
         {
             event.kind = kind.to_owned();
+            remeasure = true;
         }
         if event.done {
             if !self.terminal || self.done {
@@ -216,16 +218,23 @@ impl NativeStream {
                 let data = data.as_object_mut().ok_or_else(|| {
                     AdapterError::upstream("Copilot returned an invalid native event.")
                 })?;
-                self.normalize(&event.kind, data)?;
+                remeasure |= self.normalize(&event.kind, data)?;
             }
         }
-        let outgoing = event.encoded_len(self.limits.max_event_bytes)?;
+        let outgoing = if remeasure {
+            event.encoded_len(self.limits.max_event_bytes)?
+        } else {
+            incoming
+        };
         self.emitted_bytes =
             bounded_total(self.emitted_bytes, outgoing, self.limits.max_stream_bytes)?;
         Ok(event)
     }
 
-    fn normalize(&mut self, kind: &str, data: &mut Map<String, Value>) -> Result<()> {
+    // Nested snapshots can insert or rewrite IDs. Ordinary deltas only need a
+    // second measurement if we actually replaced a top-level reference.
+    fn normalize(&mut self, kind: &str, data: &mut Map<String, Value>) -> Result<bool> {
+        let mut remeasure = false;
         for key in [
             "output_index",
             "content_index",
@@ -249,7 +258,10 @@ impl NativeStream {
             _ => None,
         };
         let terminal_len = match data.get_mut("response") {
-            Some(resource) => self.resource(resource, terminal)?,
+            Some(resource) => {
+                remeasure = true;
+                self.resource(resource, terminal)?
+            }
             None if terminal.is_some() => {
                 return Err(AdapterError::upstream(
                     "Copilot omitted its terminal Responses resource.",
@@ -257,15 +269,16 @@ impl NativeStream {
             }
             None => None,
         };
-        if let Some(value) = data.get("response_id") {
+        if let Some(value) = data.get_mut("response_id") {
             let id = self.response_identity(value)?;
-            data.insert("response_id".into(), Value::String(id));
+            remeasure |= rewrite_id(value, id);
         }
 
         if data.contains_key("item") || data.contains_key("item_id") {
             let output_index = index(data.get("output_index"), self.limits.max_items)?;
             self.ensure_item(output_index)?;
             if let Some(item) = data.get_mut("item") {
+                remeasure = true;
                 if kind == "response.output_item.added" && self.items[&output_index].closed {
                     return Err(AdapterError::upstream(
                         "Copilot announced an already finalized output item.",
@@ -282,9 +295,9 @@ impl NativeStream {
                     true,
                 )?;
             }
-            if let Some(value) = data.get("item_id") {
+            if let Some(value) = data.get_mut("item_id") {
                 let id = self.item_identity(output_index, value)?;
-                data.insert("item_id".into(), Value::String(id));
+                remeasure |= rewrite_id(value, id);
             }
         }
         match kind {
@@ -366,7 +379,7 @@ impl NativeStream {
             self.covered_outputs(length)?;
             self.terminal = true;
         }
-        Ok(())
+        Ok(remeasure)
     }
 
     fn resource(&mut self, value: &mut Value, terminal: Option<bool>) -> Result<Option<usize>> {
@@ -376,9 +389,9 @@ impl NativeStream {
         let resource = value.as_object_mut().ok_or_else(|| {
             AdapterError::upstream("Copilot returned an invalid Responses envelope.")
         })?;
-        if let Some(value) = resource.get("id") {
+        if let Some(value) = resource.get_mut("id") {
             let id = self.response_identity(value)?;
-            resource.insert("id".into(), Value::String(id));
+            rewrite_id(value, id);
         } else if terminal.is_some() {
             return Err(AdapterError::upstream(
                 "Copilot omitted its response identifier.",
@@ -437,35 +450,32 @@ impl NativeStream {
         Ok(terminal.map(|_| output.len()))
     }
 
-    fn response_identity(&mut self, value: &Value) -> Result<String> {
+    fn response_identity(&mut self, value: &Value) -> Result<&str> {
         let id = identifier(value)?;
-        self.response_aliases.insert(id.to_owned());
-        Ok(self
-            .response_id
-            .get_or_insert_with(|| id.to_owned())
-            .clone())
+        if !self.response_aliases.contains(id) {
+            self.response_aliases.insert(id.to_owned());
+        }
+        Ok(self.response_id.get_or_insert_with(|| id.to_owned()))
     }
 
-    fn item_identity(&mut self, output_index: usize, value: &Value) -> Result<String> {
+    fn item_identity(&mut self, output_index: usize, value: &Value) -> Result<&str> {
         let id = identifier(value)?;
         self.ensure_item(output_index)?;
-        if self
-            .aliases
-            .get(id)
-            .is_some_and(|owner| *owner != output_index)
-        {
-            return Err(AdapterError::upstream(
-                "Copilot reused an item identifier across output indexes.",
-            ));
+        if let Some(owner) = self.aliases.get(id) {
+            if *owner != output_index {
+                return Err(AdapterError::upstream(
+                    "Copilot reused an item identifier across output indexes.",
+                ));
+            }
+        } else {
+            self.aliases.insert(id.to_owned(), output_index);
         }
-        self.aliases.insert(id.to_owned(), output_index);
         Ok(self
             .items
             .get_mut(&output_index)
             .expect("item exists")
             .id
-            .get_or_insert_with(|| id.to_owned())
-            .clone())
+            .get_or_insert_with(|| id.to_owned()))
     }
 
     fn ensure_item(&mut self, index: usize) -> Result<()> {
@@ -503,9 +513,9 @@ impl NativeStream {
                 "Copilot omitted a finalized output item type.",
             ));
         }
-        if let Some(value) = item.get("id") {
+        if let Some(value) = item.get_mut("id") {
             let id = self.item_identity(index, value)?;
-            item.insert("id".into(), Value::String(id));
+            rewrite_id(value, id);
         } else if let Some(id) = &self.items[&index].id {
             item.insert("id".into(), Value::String(id.clone()));
         } else if require_id {
@@ -867,6 +877,14 @@ fn bind(slot: &mut Option<String>, value: &str, message: &'static str) -> Result
 
 fn identifier(value: &Value) -> Result<&str> {
     required_string(Some(value), true)
+}
+
+fn rewrite_id(value: &mut Value, canonical: &str) -> bool {
+    if *value == canonical {
+        return false;
+    }
+    *value = Value::String(canonical.to_owned());
+    true
 }
 
 fn optional_string(value: Option<&Value>, nonempty: bool, nullable: bool) -> Result<Option<&str>> {

@@ -1,6 +1,7 @@
 //! GitHub identity and OAuth device flow. No credential persistence or UI.
 
 use crate::context::RequestContext;
+use crate::rate_limit::{self, Cooldown};
 use crate::transport::{self, Redaction};
 use adapter_protocol::{AdapterError, Result, Value};
 use reqwest::Client;
@@ -117,7 +118,6 @@ fn success(status: u16, operation: &str) -> Result<()> {
     let message = match status {
         401 => "The selected GitHub credential was rejected. Sign in again.".to_owned(),
         403 => "The selected GitHub account cannot access Copilot. Check its Copilot subscription, organization policy, and OAuth authorization.".to_owned(),
-        429 => "GitHub rate-limited the selected account. Try again later.".to_owned(),
         _ => format!("{operation} failed with HTTP {status}."),
     };
     Err(AdapterError::new(
@@ -208,6 +208,13 @@ impl AuthClient {
         }
         let response = transport::send(request, context, "GitHub authentication").await?;
         let status = response.status().as_u16();
+        if status == 429 {
+            context.check()?;
+            return Err(rate_limit::upstream(
+                response.headers(),
+                "GitHub rate-limited the selected account. Try again later.",
+            ));
+        }
         if matches!(status, 401 | 403) {
             context.check()?;
             success(status, "GitHub authentication")?;
@@ -524,6 +531,7 @@ impl fmt::Debug for CopilotSession {
 
 pub(crate) struct CopilotAuth {
     pub(crate) credential: Credential,
+    pub(crate) cooldown: Cooldown,
     http: AuthClient,
     current: Mutex<Option<Arc<CopilotSession>>>,
     refresh: AsyncMutex<()>,
@@ -533,6 +541,7 @@ impl CopilotAuth {
     pub(crate) fn new(credential: Credential, http: AuthClient) -> Self {
         Self {
             credential,
+            cooldown: Cooldown::default(),
             http,
             current: Mutex::new(None),
             refresh: AsyncMutex::new(()),
@@ -579,6 +588,7 @@ impl CopilotAuth {
         {
             return Ok(session.clone());
         }
+        self.cooldown.check()?;
         let previous = self.lock()?.take();
         let redaction = Redaction::new(&[self.credential.token()]);
         let result = async {
@@ -590,7 +600,12 @@ impl CopilotAuth {
                     None,
                     context,
                 )
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    if error.status == 429 {
+                        self.cooldown.record(error.retry_after);
+                    }
+                })?;
             success(status, "Copilot authorization")?;
             let token = payload
                 .get("token")

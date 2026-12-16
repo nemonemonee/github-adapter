@@ -306,7 +306,7 @@ pub(crate) fn body(
             decoder
                 .set_parameter(DParameter::WindowLogMax(26))
                 .map_err(|_| failure("could not bound the zstd decoder window."))?;
-            Some(decoder)
+            Some((decoder, vec![0; DECODE_CHUNK]))
         }
         _ => {
             return Err(failure(
@@ -318,8 +318,7 @@ pub(crate) fn body(
         let mut received = 0usize;
         let mut decoded = 0usize;
         let mut finished_frame = false;
-        let mut output = vec![0; DECODE_CHUNK];
-        while let Some(chunk) = context.bounded(async {
+        while let Some(mut chunk) = context.bounded(async {
             response.chunk().await.map_err(|_| failure("disconnected while its response was being read."))
         }).await? {
             context.check()?;
@@ -329,7 +328,7 @@ pub(crate) fn body(
             if chunk.is_empty() {
                 continue;
             }
-            if let Some(decoder) = &mut decoder {
+            if let Some((decoder, output)) = &mut decoder {
                 let mut offset = 0;
                 let mut drain = false;
                 while offset < chunk.len() || drain {
@@ -337,7 +336,7 @@ pub(crate) fn body(
                     if finished_frame {
                         decoder.reinit().map_err(|_| failure("returned invalid concatenated zstd data."))?;
                     }
-                    let progress = decoder.run_on_buffers(&chunk[offset..], &mut output)
+                    let progress = decoder.run_on_buffers(&chunk[offset..], output)
                         .map_err(|_| failure("returned invalid zstd data."))?;
                     offset += progress.bytes_read;
                     finished_frame = progress.remaining == 0;
@@ -356,10 +355,11 @@ pub(crate) fn body(
                     drain = !finished_frame && progress.bytes_written == output.len();
                 }
             } else {
-                for fragment in chunk.chunks(DECODE_CHUNK) {
+                while chunk.len() > DECODE_CHUNK {
+                    yield chunk.split_to(DECODE_CHUNK);
                     context.check()?;
-                    yield Bytes::copy_from_slice(fragment);
                 }
+                yield chunk;
             }
         }
         if decoder.is_some() && !finished_frame {
@@ -474,4 +474,32 @@ pub(crate) fn request_id() -> String {
         time.subsec_nanos() & 0xfff,
         sequence & 0xffffffffffff,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn identity_fragments_share_storage_and_check_cancellation_between_slices() {
+        let source = Bytes::from(vec![42; DECODE_CHUNK * 2 + 1]);
+        for cancel in [false, true] {
+            let context = RequestContext::new(Duration::from_secs(5)).unwrap();
+            let response = axum::http::Response::new(source.clone()).into();
+            let mut stream = body(response, context.clone(), source.len(), "fixture").unwrap();
+            let first = stream.next().await.unwrap().unwrap();
+            assert_eq!(first.len(), DECODE_CHUNK);
+            assert_eq!(first.as_ptr(), source.as_ptr());
+            if cancel {
+                context.cancellation.cancel();
+                assert_eq!(stream.next().await.unwrap().unwrap_err().status, 499);
+            } else {
+                let second = stream.next().await.unwrap().unwrap();
+                assert_eq!(second.as_ptr(), source[DECODE_CHUNK..].as_ptr());
+                assert_eq!(second.len(), DECODE_CHUNK);
+                assert_eq!(&stream.next().await.unwrap().unwrap()[..], &[42]);
+                assert!(stream.next().await.is_none());
+            }
+        }
+    }
 }

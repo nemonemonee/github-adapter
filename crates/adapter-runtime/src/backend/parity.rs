@@ -107,6 +107,13 @@ impl Backend {
             .timeout(transport::timeout(&ctx, Some(transport::CONTROL_TIMEOUT))?);
         let response = transport::send(request, &ctx, "MAI response history").await?;
         let status = response.status().as_u16();
+        if status == 429 {
+            let mut error =
+                rate_limit::upstream(response.headers(), "MAI response retrieval failed.");
+            let payload = rate_limit::details(response, &ctx).await?;
+            error.message = transport::message(&payload, &error.message);
+            return Err(error);
+        }
         let value = transport::read_json(
             response,
             &ctx,

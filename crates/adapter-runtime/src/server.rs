@@ -1,11 +1,11 @@
-use crate::backend::{Backend, EventStream};
+use crate::backend::{Backend, Frame, FrameStream};
 use crate::context::{CancelOnDrop, RequestContext};
 use crate::http_routes::Endpoint;
 use adapter_protocol::anthropic;
-use adapter_protocol::sse::SseEvent;
 use adapter_protocol::{AdapterError, Result, Value};
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::State;
+use axum::http::header::RETRY_AFTER;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router};
@@ -53,7 +53,52 @@ impl Default for ServerOptions {
 struct ServerState {
     backend: Arc<Backend>,
     options: ServerOptions,
-    admission: Arc<Semaphore>,
+    admission: Arc<Admission>,
+}
+
+const MAX_WAITING: usize = 8;
+const ADMISSION_WAIT: Duration = Duration::from_millis(250);
+
+struct Admission {
+    active: Arc<Semaphore>,
+    waiting: Semaphore,
+}
+
+impl Admission {
+    fn new(limit: usize) -> Self {
+        Self {
+            active: Arc::new(Semaphore::new(limit)),
+            waiting: Semaphore::new(MAX_WAITING),
+        }
+    }
+
+    async fn acquire(&self, context: &RequestContext) -> Result<OwnedSemaphorePermit> {
+        context.check()?;
+        if let Ok(permit) = self.active.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        let overloaded = || {
+            AdapterError::new(
+                429,
+                "local_concurrency_limit",
+                "The local concurrency limit is reached.",
+            )
+        };
+        // Bound waiters before reading request bodies. Tokio queues permit
+        // acquisitions FIFO and removes cancelled futures from that queue.
+        let _waiting = self.waiting.try_acquire().map_err(|_| overloaded())?;
+        context
+            .bounded(async {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep(ADMISSION_WAIT) => Err(overloaded()),
+                    permit = self.active.clone().acquire_owned() => permit.map_err(|_| {
+                        AdapterError::new(503, "server_stopping", "The local server is stopping.")
+                    }),
+                }
+            })
+            .await
+    }
 }
 
 #[derive(Clone)]
@@ -73,7 +118,7 @@ pub fn router(backend: Arc<Backend>, options: ServerOptions) -> Result<Router> {
     }
     Ok(Router::new().fallback(dispatch).with_state(ServerState {
         backend,
-        admission: Arc::new(Semaphore::new(options.max_active_requests)),
+        admission: Arc::new(Admission::new(options.max_active_requests)),
         options,
     }))
 }
@@ -176,11 +221,19 @@ fn error_response(error: AdapterError, anthropic: bool) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR
         }
     };
-    let mut payload = json!({"error": {"type": error.code, "message": error.message}});
+    let mut payload = if status == StatusCode::TOO_MANY_REQUESTS {
+        json!({"error": {"type": "rate_limit_error", "code": error.code, "message": error.message}})
+    } else {
+        json!({"error": {"type": error.code, "message": error.message}})
+    };
     if anthropic {
         payload["type"] = json!("error");
     }
-    (status, Json(payload)).into_response()
+    let mut response = (status, Json(payload)).into_response();
+    if let Some(delay) = error.retry_after {
+        response.headers_mut().insert(RETRY_AFTER, delay.into());
+    }
+    response
 }
 
 fn permitted_origin(headers: &HeaderMap) -> Result<()> {
@@ -394,15 +447,9 @@ async fn dispatch(State(state): State<ServerState>, request: Request<Body>) -> R
             let id = endpoint.history_id()?.ok_or_else(|| {
                 AdapterError::new(404, "not_found_error", "Unknown adapter endpoint.")
             })?;
-            let _permit = state.admission.clone().try_acquire_owned().map_err(|_| {
-                AdapterError::new(
-                    429,
-                    "rate_limit_error",
-                    "The local concurrency limit is reached.",
-                )
-            })?;
             let context =
                 RequestContext::with_cancellation(Duration::from_secs(30), cancellation.clone())?;
+            let _permit = state.admission.acquire(&context).await?;
             state
                 .backend
                 .response_history(&id, method == Method::DELETE, context)
@@ -420,24 +467,15 @@ async fn dispatch(State(state): State<ServerState>, request: Request<Body>) -> R
             false,
         );
     }
-    let permit = match state.admission.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return error_response(
-                AdapterError::new(
-                    429,
-                    "rate_limit_error",
-                    "The local concurrency limit is reached.",
-                ),
-                anthropic,
-            );
-        }
-    };
     let body_context =
         match RequestContext::with_cancellation(state.options.body_timeout, cancellation.clone()) {
             Ok(context) => context,
             Err(error) => return error_response(error, anthropic),
         };
+    let permit = match state.admission.acquire(&body_context).await {
+        Ok(permit) => permit,
+        Err(error) => return error_response(error, anthropic),
+    };
     let payload = match body_context.bounded(payload(request, &state.options)).await {
         Ok(payload) => payload,
         Err(error) => return error_response(error, anthropic),
@@ -493,7 +531,7 @@ async fn dispatch(State(state): State<ServerState>, request: Request<Body>) -> R
 
 enum Inference {
     Json(Value),
-    Stream(EventStream),
+    Stream(FrameStream),
 }
 
 async fn inference(
@@ -508,7 +546,7 @@ async fn inference(
         .unwrap_or(false);
     match endpoint {
         Endpoint::Responses if streaming => Ok(Inference::Stream(
-            backend.clone().stream_responses(payload, context).await?,
+            backend.clone().response_frames(payload, context).await?,
         )),
         Endpoint::Responses => Ok(Inference::Json(
             backend.complete_responses(payload, context).await?,
@@ -517,7 +555,7 @@ async fn inference(
             backend.compact_responses(payload, context).await?,
         )),
         Endpoint::Chat if streaming => Ok(Inference::Stream(
-            backend.clone().stream_chat(payload, context).await?,
+            backend.clone().chat_frames(payload, context).await?,
         )),
         Endpoint::Chat => Ok(Inference::Json(
             backend.complete_chat(payload, context).await?,
@@ -526,7 +564,7 @@ async fn inference(
             let message = backend.complete_messages(payload, context).await?;
             if streaming {
                 Ok(Inference::Stream(Box::pin(futures_util::stream::iter(
-                    anthropic::events(&message)?.into_iter().map(Ok),
+                    anthropic::events(&message)?.into_iter().map(Frame::encode),
                 ))))
             } else {
                 Ok(Inference::Json(message))
@@ -541,8 +579,8 @@ async fn inference(
 }
 
 struct OutgoingEvents {
-    inner: EventStream,
-    first: Option<SseEvent>,
+    inner: FrameStream,
+    first: Option<Frame>,
     sequence: Option<u64>,
     finished: bool,
     guard: Option<CancelOnDrop>,
@@ -569,18 +607,19 @@ impl Stream for OutgoingEvents {
                 Poll::Pending => return Poll::Pending,
             }
         };
-        match event.and_then(|event| {
-            if let Some(sequence) = event
-                .data
-                .as_ref()
-                .and_then(|data| data.get("sequence_number"))
-                .and_then(Value::as_u64)
-            {
-                self.sequence = Some(sequence);
+        match event {
+            Ok(frame) => {
+                if let Some(sequence) = frame
+                    .event
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("sequence_number"))
+                    .and_then(Value::as_u64)
+                {
+                    self.sequence = Some(sequence);
+                }
+                Poll::Ready(Some(Ok(frame.bytes)))
             }
-            event.to_bytes()
-        }) {
-            Ok(bytes) => Poll::Ready(Some(Ok(Bytes::from(bytes)))),
             Err(error) => {
                 self.finished = true;
                 self.guard.take();
@@ -613,6 +652,39 @@ impl Stream for OutgoingEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn admission_is_fifo_bounded_and_releases_cancelled_queue_slots() {
+        let admission = Admission::new(1);
+        let ctx = RequestContext::new(Duration::from_secs(5)).unwrap();
+        let active = admission.acquire(&ctx).await.unwrap();
+        let queued = ctx.child();
+        let mut first = Box::pin(admission.acquire(&ctx));
+        let mut cancelled = Box::pin(admission.acquire(&queued));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        let mut others = Vec::new();
+        for _ in 2..MAX_WAITING {
+            let mut next = Box::pin(admission.acquire(&ctx));
+            assert!(futures_util::poll!(&mut next).is_pending());
+            others.push(next);
+        }
+        let mut full = Box::pin(admission.acquire(&ctx));
+        assert!(matches!(
+            futures_util::poll!(&mut full),
+            Poll::Ready(Err(error)) if error.code == "local_concurrency_limit"
+        ));
+        queued.cancellation.cancel();
+        assert_eq!(cancelled.await.unwrap_err().status, 499);
+        let mut last = Box::pin(admission.acquire(&ctx));
+        assert!(futures_util::poll!(&mut last).is_pending());
+        drop(active);
+        assert!(futures_util::poll!(&mut last).is_pending());
+        let admitted = first.await.unwrap();
+        drop(others);
+        drop(admitted);
+        drop(last.await.unwrap());
+    }
 
     #[test]
     fn browser_origins_do_not_enable_cross_site_inference() {

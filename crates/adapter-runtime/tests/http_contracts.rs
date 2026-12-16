@@ -179,7 +179,12 @@ async fn upstream_request(mut stream: TcpStream, state: Arc<FixtureState>) {
             let request: Value = serde_json::from_slice(&body).unwrap();
             *state.last_request.lock().await = Some(request.clone());
             let count = state.inference_calls.fetch_add(1, Ordering::SeqCst);
-            if request["input"] == "slow" {
+            if request["input"] == "slow" || request["input"] == "held-stream" {
+                if request["input"] == "held-stream" {
+                    stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\n\r\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"held\",\"output\":[]}}\n\n",
+                    ).await.unwrap();
+                }
                 state.started.notify_one();
                 let mut byte = [0];
                 match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte)).await {
@@ -394,6 +399,10 @@ async fn admission_is_bounded_but_health_remains_available() {
         .await
         .unwrap();
     assert_eq!(response.status().as_u16(), 429);
+    assert!(!response.headers().contains_key("retry-after"));
+    let error = response.json::<Value>().await.unwrap();
+    assert_eq!(error["error"]["type"], "rate_limit_error");
+    assert_eq!(error["error"]["code"], "local_concurrency_limit");
     assert!(
         fixture
             .client
@@ -412,6 +421,50 @@ async fn admission_is_bounded_but_health_remains_available() {
     )
     .await
     .unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn a_short_burst_waits_for_stream_drop_without_blocking_health() {
+    let fixture = Fixture::new(ServerOptions {
+        max_active_requests: 1,
+        ..ServerOptions::default()
+    })
+    .await;
+    let url = format!("{}/responses", fixture.endpoint);
+    let mut stream = fixture
+        .client
+        .post(&url)
+        .json(&json!({"model":"fixture-model","input":"held-stream","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert!(stream.chunk().await.unwrap().is_some());
+    let next = fixture
+        .client
+        .post(&url)
+        .json(&json!({"model":"fixture-model","input":"next"}))
+        .send();
+    tokio::pin!(next);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut next)
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .client
+            .get(format!("{}/health", fixture.endpoint))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(fixture.upstream.inference_calls.load(Ordering::SeqCst), 1);
+    drop(stream);
+    assert!(next.await.unwrap().status().is_success());
+    assert_eq!(fixture.upstream.inference_calls.load(Ordering::SeqCst), 2);
     fixture.stop().await;
 }
 

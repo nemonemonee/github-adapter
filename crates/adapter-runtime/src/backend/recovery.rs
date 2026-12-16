@@ -191,7 +191,7 @@ impl Recovery {
             value["recovery"] = json!(outcome);
         }
     }
-    fn candidate(&self, prepared: &Prepared) -> Option<Prepared> {
+    fn candidate(&self, prepared: &Prepared) -> Option<Vec<Value>> {
         if !self.enabled() || !prepared.binding.github() || !prepared.native {
             return None;
         }
@@ -228,11 +228,17 @@ impl Recovery {
         if !changed || sanitized.is_empty() {
             return None;
         }
-        let mut next = prepared.clone();
-        next.request["input"] = json!(sanitized);
-        next.outgoing = next.request.clone();
-        next.trace = Trace::new(prepared.trace.id);
-        Some(next)
+        Some(sanitized)
+    }
+}
+
+impl Prepared {
+    fn recovered(&self, input: Vec<Value>) -> Result<Self> {
+        let mut next = self.clone();
+        next.request["input"] = Value::Array(input);
+        next.outgoing = Outgoing::encode(&next.request, next.binding.github())?;
+        next.trace = Trace::new(self.trace.id);
+        Ok(next)
     }
 }
 
@@ -257,6 +263,7 @@ impl Backend {
             && prepared.trace.eligible()
             && retryable(error)
         {
+            let next = prepared.recovered(next)?;
             self.recovery.outcome(id, "retrying");
             let result = self.complete_prepared(payload, next, ctx.child()).await;
             self.recovery.outcome(
@@ -277,6 +284,14 @@ impl Backend {
         payload: Value,
         ctx: RequestContext,
     ) -> Result<EventStream> {
+        Ok(stream::events(self.response_frames(payload, ctx).await?))
+    }
+
+    pub(crate) async fn response_frames(
+        self: Arc<Self>,
+        payload: Value,
+        ctx: RequestContext,
+    ) -> Result<FrameStream> {
         let guard = ctx.cancel_on_drop();
         let prepared = self
             .prepare(&payload, RequestKind::Responses { stream: true }, &ctx)
@@ -300,11 +315,12 @@ impl Backend {
         let stream = match first {
             Ok(stream) => stream,
             Err(error) if prepared.trace.eligible() && retryable(&error) => {
+                let next = prepared.recovered(next.take().unwrap())?;
                 retried = true;
                 self.recovery.outcome(id, "retrying");
                 match self
                     .clone()
-                    .stream_prepared(payload.clone(), next.take().unwrap(), ctx.child())
+                    .stream_prepared(payload.clone(), next, ctx.child())
                     .await
                 {
                     Ok(stream) => stream,
@@ -324,26 +340,27 @@ impl Backend {
             let mut emitted = false;
             loop {
                 match stream.next().await {
-                    Some(Ok(event)) => {
-                        if !retried && !emitted && lifecycle(&event) {
-                            let length = event.to_bytes()?.len();
+                    Some(Ok(frame)) => {
+                        if !retried && !emitted && lifecycle(&frame.event) {
+                            let length = frame.bytes.len();
                             if held_bytes.saturating_add(length) <= PRELUDE_BYTES {
-                                held_bytes += length; held.push(event); continue;
+                                held_bytes += length; held.push(frame); continue;
                             }
                         }
                         emitted = true;
                         for event in held.drain(..) { yield event; }
-                        if retried && is_terminal(&event) { self.recovery.outcome(id, "succeeded"); }
-                        yield event;
+                        if retried && is_terminal(&frame.event) { self.recovery.outcome(id, "succeeded"); }
+                        yield frame;
                     }
                     Some(Err(error)) if !retried && !emitted && prepared.trace.eligible() && retryable(&error) => {
+                        let next = prepared.recovered(next.take().unwrap())?;
                         held.clear();
                         retried = true;
                         self.recovery.outcome(id, "retrying");
                         // The failed attempt owns a child cancellation token. Dropping
                         // it must not cancel the parent's remaining recovery budget.
                         drop(stream);
-                        stream = match self.clone().stream_prepared(payload.clone(), next.take().unwrap(), ctx.child()).await {
+                        stream = match self.clone().stream_prepared(payload.clone(), next, ctx.child()).await {
                             Ok(stream) => stream,
                             Err(error) => { self.recovery.outcome(id, "failed"); Err(error)?; unreachable!() }
                         };

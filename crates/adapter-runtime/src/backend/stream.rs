@@ -5,13 +5,32 @@ use adapter_protocol::chat_stream::ChatResponseStream;
 use adapter_protocol::identity::NativeStream;
 use adapter_protocol::sse::SseEvent;
 use adapter_protocol::{AdapterError, Result, Value};
-use futures_util::{Stream, StreamExt};
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt, TryStreamExt};
 use reqwest::Response;
 use reqwest::header::CONTENT_ENCODING;
 use std::collections::BTreeSet;
 use std::pin::Pin;
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<SseEvent>> + Send + 'static>>;
+pub(crate) type FrameStream = Pin<Box<dyn Stream<Item = Result<Frame>> + Send + 'static>>;
+
+#[derive(Debug)]
+pub(crate) struct Frame {
+    pub event: SseEvent,
+    pub bytes: Bytes,
+}
+
+impl Frame {
+    pub(crate) fn encode(event: SseEvent) -> Result<Self> {
+        let bytes = event.to_bytes()?.into();
+        Ok(Self { event, bytes })
+    }
+}
+
+pub(super) fn events(stream: FrameStream) -> EventStream {
+    Box::pin(stream.map_ok(|frame| frame.event))
+}
 
 #[derive(Default)]
 pub(super) struct OutputBudget {
@@ -19,19 +38,16 @@ pub(super) struct OutputBudget {
 }
 
 impl OutputBudget {
-    pub(super) fn add(&mut self, bytes: usize) -> Result<()> {
+    pub(super) fn event(&mut self, event: SseEvent) -> Result<Frame> {
+        let frame = Frame::encode(event)?;
         self.bytes = self
             .bytes
-            .checked_add(bytes)
+            .checked_add(frame.bytes.len())
             .filter(|bytes| *bytes <= adapter_protocol::sse::MAX_SSE_STREAM_BYTES)
             .ok_or_else(|| {
                 AdapterError::upstream("The outgoing SSE stream exceeds the byte limit.")
             })?;
-        Ok(())
-    }
-
-    pub(super) fn event(&mut self, event: &SseEvent) -> Result<()> {
-        self.add(event.to_bytes()?.len())
+        Ok(frame)
     }
 }
 
@@ -113,7 +129,7 @@ pub(super) fn compressed(response: &Response) -> bool {
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("zstd"))
 }
 
-pub(super) fn redacted_stream(stream: EventStream, redaction: Redaction) -> EventStream {
+pub(super) fn redacted_stream(stream: FrameStream, redaction: Redaction) -> FrameStream {
     Box::pin(stream.map(move |event| event.map_err(|error| redaction.error(error))))
 }
 

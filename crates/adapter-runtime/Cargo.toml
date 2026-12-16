@@ -24,6 +24,7 @@ zstd.workspace = true
 tracing.workspace = true
 base64 = "0.22.1"
 image = { version = "0.25.8", default-features = false, features = ["png", "jpeg", "webp"] }
+httpdate = "1"
 
 [dev-dependencies]
 tempfile = "3"

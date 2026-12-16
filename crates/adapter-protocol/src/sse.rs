@@ -46,15 +46,18 @@ impl SseEvent {
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        let size = self.encoded_len(MAX_SSE_EVENT_BYTES)?;
-        let mut bytes = Vec::with_capacity(size);
-        self.write_frame(&mut bytes).map_err(|_| frame_error())?;
+        let mut bytes = Vec::with_capacity(192);
+        self.write_checked(&mut bytes, MAX_SSE_EVENT_BYTES)?;
         Ok(bytes)
     }
 
     pub(crate) fn encoded_len(&self, max_bytes: usize) -> Result<usize> {
+        self.write_checked(io::sink(), max_bytes)
+    }
+
+    fn write_checked(&self, writer: impl Write, max_bytes: usize) -> Result<usize> {
         self.validate()?;
-        let mut counter = ByteLimit::new(io::sink(), max_bytes);
+        let mut counter = ByteLimit::new(writer, max_bytes);
         self.write_frame(&mut counter).map_err(|_| {
             AdapterError::upstream("The encoded streaming event exceeds the byte limit.")
         })?;

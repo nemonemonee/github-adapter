@@ -5,7 +5,25 @@ use crate::history::input_items;
 use crate::selection::Provider;
 use crate::transport;
 use adapter_protocol::{AdapterError, Result, Value};
+use bytes::Bytes;
 use serde_json::json;
+
+#[derive(Clone)]
+pub(super) struct Outgoing {
+    pub body: Bytes,
+    pub initiator: &'static str,
+    pub vision: bool,
+}
+
+impl Outgoing {
+    pub(super) fn encode(payload: &Value, github: bool) -> Result<Self> {
+        Ok(Self {
+            body: transport::encode(payload, transport::INFERENCE_BYTES)?.into(),
+            initiator: initiator(payload),
+            vision: github && contains_image(payload),
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RequestKind {
@@ -247,9 +265,10 @@ pub(super) fn remove_unsupported_image_tools(request: &mut Value) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn initiator(payload: Option<&Value>) -> &'static str {
+fn initiator(payload: &Value) -> &'static str {
     let last = payload
-        .and_then(|payload| payload.get("input").or_else(|| payload.get("messages")))
+        .get("input")
+        .or_else(|| payload.get("messages"))
         .and_then(Value::as_array)
         .and_then(|history| history.last());
     if last.is_some_and(|last| {
@@ -262,7 +281,7 @@ pub(super) fn initiator(payload: Option<&Value>) -> &'static str {
     }
 }
 
-pub(super) fn contains_image(payload: &Value) -> bool {
+fn contains_image(payload: &Value) -> bool {
     payload
         .get("input")
         .or_else(|| payload.get("messages"))

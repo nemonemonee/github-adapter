@@ -267,8 +267,8 @@ async fn received_auth_errors_retire_display_cache_and_never_become_cached_succe
 }
 
 #[tokio::test]
-async fn rejected_metadata_headers_retire_display_cache_without_waiting_for_error_body() {
-    for status in [401, 403] {
+async fn rejected_metadata_headers_never_turn_into_stale_successes_or_inference() {
+    for status in [401, 403, 429] {
         for reject_token in [false, true] {
             let exchanges = Arc::new(AtomicUsize::new(0));
             let token_calls = exchanges.clone();
@@ -283,6 +283,7 @@ async fn rejected_metadata_headers_retire_display_cache_without_waiting_for_erro
                         gate.clone(),
                     )
                     .status(status)
+                    .header("Retry-After", "30")
                 };
                 match request.path.as_str() {
                     "/user" => Reply::json(json!({"login": "user"})),
@@ -314,11 +315,13 @@ async fn rejected_metadata_headers_retire_display_cache_without_waiting_for_erro
             } else {
                 backend.catalog.lock().await.as_mut().unwrap().expires_at = Instant::now();
             }
+            let error = backend.model_catalog(&context()).await.unwrap_err();
+            assert_eq!(error.status, status);
+            assert_eq!(error.retry_after, (status == 429).then_some(30));
             assert_eq!(
-                backend.model_catalog(&context()).await.unwrap_err().status,
-                status
+                backend.display_catalog.read().unwrap().is_some(),
+                status == 429
             );
-            assert!(backend.display_catalog.read().unwrap().is_none());
             assert_eq!(
                 backend
                     .complete_responses(json!({"model":"m","input":"hello"}), context())
@@ -327,6 +330,13 @@ async fn rejected_metadata_headers_retire_display_cache_without_waiting_for_erro
                     .status,
                 status
             );
+            if status == 429 {
+                assert_eq!(
+                    fixture.requests().len(),
+                    4,
+                    "no repeated refresh during cooldown"
+                );
+            }
             assert!(
                 fixture
                     .requests()

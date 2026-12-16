@@ -24,6 +24,21 @@ a 32 MiB serialized-JSON budget. It is held in memory and lost on restart.
 `store: false` disables local retention. It does not change upstream retention.
 `previous_response_id` continuation requires compatible account, model and route.
 
+## Backpressure
+
+By default, eight requests can run at once, including streams until they close.
+Up to eight more can wait in arrival order for 250 ms before the adapter reads
+their bodies. A full queue or expired wait returns HTTP 429 with
+`error.code: local_concurrency_limit`. Health checks bypass the queue.
+
+An upstream HTTP 429 returns `error.code: rate_limit_exceeded` even if its error
+body is missing or unreadable. A valid `Retry-After` delay or HTTP date is
+returned as seconds. Clients sharing the selected GitHub account in this adapter
+see the remaining wait without another upstream call. The adapter suppresses
+calls for up to an hour (one second without a usable hint), but reports the full
+advised delay. It does not replay the request or change model, account or provider.
+MAI does not share this cooldown.
+
 ## Boundaries
 
 - Personal mode does not emulate background Responses or a remote conversation store.

@@ -12,6 +12,7 @@ mod stream;
 use crate::auth::{AuthClient, CopilotAuth, CopilotSession, Credential};
 use crate::context::{CancelOnDrop, RequestContext};
 use crate::history::{HistoryLimits, ResponseHistory};
+use crate::rate_limit;
 use crate::selection::{AccountScope, Provider, SelectedRoute};
 use crate::transport::{self, Redaction};
 use adapter_protocol::chat::{chat_to_response, response_events, responses_to_chat};
@@ -21,8 +22,7 @@ use adapter_protocol::{AdapterError, Result, Value, compaction};
 use futures_util::StreamExt;
 use models::Catalog;
 use request::{
-    RequestKind, cap_tokens, contains_image, initiator, remove_unsupported_image_tools,
-    validate_github_controls,
+    Outgoing, RequestKind, cap_tokens, remove_unsupported_image_tools, validate_github_controls,
 };
 use reqwest::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, Response};
@@ -41,6 +41,7 @@ use tokio::time::Instant;
 use url::Url;
 
 pub use stream::EventStream;
+pub(crate) use stream::{Frame, FrameStream};
 
 pub enum BackendConfig {
     Github {
@@ -144,7 +145,7 @@ enum Operation {
 struct Prepared {
     trace: recovery::Trace,
     request: Value,
-    outgoing: Value,
+    outgoing: Outgoing,
     binding: Binding,
     route: SelectedRoute,
     history_route: String,
@@ -201,7 +202,7 @@ impl Backend {
                 });
                 let binding = backend.binding(&ctx).await?;
                 let response = backend
-                    .open(&binding, Operation::Health, None, false, &ctx, None)
+                    .open(&binding, Operation::Health, false, &ctx, None)
                     .await?;
                 let health = transport::read_json(
                     response,
@@ -322,7 +323,6 @@ impl Backend {
         &self,
         binding: &Binding,
         operation: Operation,
-        payload: Option<&Value>,
         streaming: bool,
         context: &RequestContext,
         prepared: Option<&Prepared>,
@@ -344,7 +344,7 @@ impl Backend {
                 (false, Operation::Responses) => ("/v1/responses", true),
                 (false, Operation::Chat) => ("/v1/chat/completions", true),
             };
-            if post != payload.is_some() {
+            if post != prepared.is_some() {
                 return Err(AdapterError::new(
                     500,
                     "invalid_operation",
@@ -371,13 +371,14 @@ impl Backend {
                     context,
                     (!post).then_some(transport::CONTROL_TIMEOUT),
                 )?);
-            if let Some(payload) = payload {
+            if let Some(prepared) = prepared {
                 request = request
                     .header(CONTENT_TYPE, "application/json")
-                    .body(transport::encode(payload, transport::INFERENCE_BYTES)?);
+                    .body(prepared.outgoing.body.clone());
             }
-            if let Binding::Github { session, .. } = binding {
+            if let Binding::Github { auth, session } = binding {
                 session.check()?;
+                auth.cooldown.check()?;
                 request = request
                     .header(AUTHORIZATION, transport::bearer("Bearer", session.token())?)
                     .header(
@@ -393,13 +394,12 @@ impl Backend {
                     .header("X-Request-Id", transport::request_id())
                     .header(
                         "X-Initiator",
-                        if matches!(operation, Operation::Chat) {
-                            initiator(payload)
-                        } else {
-                            "user"
+                        match (operation, prepared) {
+                            (Operation::Chat, Some(prepared)) => prepared.outgoing.initiator,
+                            _ => "user",
                         },
                     );
-                if payload.is_some_and(contains_image) {
+                if prepared.is_some_and(|prepared| prepared.outgoing.vision) {
                     request = request.header("Copilot-Vision-Request", "true");
                 }
             }
@@ -441,27 +441,38 @@ impl Backend {
                 ));
             }
             if !(200..300).contains(&status) {
-                let payload = transport::read_json(
-                    response,
-                    context,
-                    transport::AUTH_BYTES,
-                    "Selected upstream",
-                )
-                .await?;
+                let mut error;
+                let payload = if status == 429 {
+                    error = rate_limit::upstream(
+                        response.headers(),
+                        "The selected upstream returned HTTP 429.",
+                    );
+                    if let Binding::Github { auth, .. } = binding {
+                        auth.cooldown.record(error.retry_after);
+                    }
+                    rate_limit::details(response, context).await?
+                } else {
+                    error = AdapterError::new(
+                        transport::error_status(status),
+                        "upstream_error",
+                        format!("The selected upstream returned HTTP {status}."),
+                    );
+                    transport::read_json(
+                        response,
+                        context,
+                        transport::AUTH_BYTES,
+                        "Selected upstream",
+                    )
+                    .await?
+                };
                 if let Some(prepared) =
                     prepared.filter(|_| matches!(operation, Operation::Responses))
                 {
                     self.recovery
                         .observe_failure(prepared, "http_error", &payload, &redaction);
                 }
-                return Err(AdapterError::new(
-                    transport::error_status(status),
-                    "upstream_error",
-                    transport::message(
-                        &payload,
-                        &format!("The selected upstream returned HTTP {status}."),
-                    ),
-                ));
+                error.message = transport::message(&payload, &error.message);
+                return Err(error);
             }
             Ok(response)
         }
@@ -483,7 +494,6 @@ impl Backend {
             } else {
                 Operation::Chat
             },
-            Some(&prepared.outgoing),
             streaming,
             context,
             Some(prepared),
@@ -558,7 +568,7 @@ impl Backend {
                     Some(self.read_cache(context).await?)
                 };
                 let response = self
-                    .open(&binding, Operation::Models, None, false, context, None)
+                    .open(&binding, Operation::Models, false, context, None)
                     .await?;
                 if transport::content_type(&response)? == "text/event-stream" {
                     return Err(AdapterError::upstream(
@@ -762,7 +772,7 @@ impl Backend {
                 });
             }
             let outgoing = if native || kind.is_chat() {
-                request.clone()
+                Outgoing::encode(&request, github)?
             } else {
                 let mut chat = responses_to_chat(&request, kind.stream())?;
                 if !model.vendor.eq_ignore_ascii_case("openai") {
@@ -773,9 +783,8 @@ impl Backend {
                         fields.insert("max_tokens".into(), tokens);
                     }
                 }
-                chat
+                Outgoing::encode(&chat, github)?
             };
-            transport::encode(&outgoing, transport::INFERENCE_BYTES)?;
             Ok(Prepared {
                 trace: self.recovery.trace(),
                 request,
@@ -991,7 +1000,7 @@ impl Backend {
         payload: Value,
         prepared: Prepared,
         ctx: RequestContext,
-    ) -> Result<EventStream> {
+    ) -> Result<FrameStream> {
         let guard = ctx.cancel_on_drop();
         let redaction = prepared.binding.redaction();
         let mode = if prepared.native {
@@ -1017,13 +1026,12 @@ impl Backend {
             let converted = chat_to_response(&completion, &prepared.request)
                 .map_err(|error| redaction.error(error))?;
             let events = response_events(&converted).map_err(|error| redaction.error(error))?;
-            let stream: EventStream = Box::pin(async_stream::try_stream! {
+            let stream: FrameStream = Box::pin(async_stream::try_stream! {
                 let _guard = guard;
                 let mut budget = OutputBudget::default();
-                for mut event in events {
+                for event in events {
                     ctx.check()?;
-                    self.retain_event(&payload, &prepared, &mut event, &mut budget, &ctx)?;
-                    yield event;
+                    yield self.retain_event(&payload, &prepared, event, &mut budget, &ctx)?;
                 }
             });
             return Ok(redacted_stream(stream, redaction));
@@ -1051,39 +1059,11 @@ impl Backend {
         &self,
         payload: &Value,
         prepared: &Prepared,
-        event: &mut SseEvent,
+        mut event: SseEvent,
         budget: &mut OutputBudget,
         context: &RequestContext,
-    ) -> Result<()> {
-        if is_terminal(event) {
-            let store = {
-                let response = event
-                    .data
-                    .as_mut()
-                    .and_then(|data| data.get_mut("response"))
-                    .ok_or_else(|| AdapterError::upstream("Missing terminal event data."))?;
-                self.annotate_response(payload, prepared, response)?
-            };
-            budget.event(event)?;
-            context.check()?;
-            let response = event
-                .data
-                .as_mut()
-                .and_then(|data| data.get_mut("response"))
-                .ok_or_else(|| AdapterError::upstream("Missing terminal event data."))?;
-            if store
-                && !self.history.remember(
-                    prepared.request.clone(),
-                    response.clone(),
-                    &prepared.history_route,
-                )?
-            {
-                response["store"] = json!(false);
-                event.to_bytes()?;
-                // Changing true to false adds one byte and did not retain an entry.
-                budget.add(1)?;
-            }
-        } else {
+    ) -> Result<Frame> {
+        if !is_terminal(&event) {
             if payload.get("store") == Some(&Value::Bool(false))
                 && let Some(response) = event
                     .data
@@ -1093,12 +1073,39 @@ impl Backend {
             {
                 response["store"] = json!(false);
             }
-            budget.event(event)?;
+            return budget.event(event);
         }
-        Ok(())
+        let response = event
+            .data
+            .as_mut()
+            .and_then(|data| data.get_mut("response"))
+            .ok_or_else(|| AdapterError::upstream("Missing terminal event data."))?;
+        let store = self.annotate_response(payload, prepared, response)?;
+        // Check the exact final frame before committing a successful history entry.
+        let previous = budget.bytes;
+        let mut frame = budget.event(event)?;
+        context.check()?;
+        if store {
+            let response = frame
+                .event
+                .data
+                .as_mut()
+                .and_then(|data| data.get_mut("response"))
+                .ok_or_else(|| AdapterError::upstream("Missing terminal event data."))?;
+            if !self.history.remember(
+                prepared.request.clone(),
+                response.clone(),
+                &prepared.history_route,
+            )? {
+                response["store"] = json!(false);
+                budget.bytes = previous;
+                return budget.event(frame.event);
+            }
+        }
+        Ok(frame)
     }
 
-    fn pipeline(self: Arc<Self>, run: StreamRun) -> EventStream {
+    fn pipeline(self: Arc<Self>, run: StreamRun) -> FrameStream {
         let StreamRun {
             payload,
             prepared,
@@ -1109,16 +1116,16 @@ impl Backend {
             verify_eof,
         } = run;
         let redaction = prepared.binding.redaction();
-        let stream: EventStream = Box::pin(async_stream::try_stream! {
+        let stream: FrameStream = Box::pin(async_stream::try_stream! {
             let _guard = guard;
             let mut framing = SseDecoder::new(StreamLimits::default());
             let mut held = Vec::new();
             let mut budget = OutputBudget::default();
             context.check()?;
             for event in mode.start()? {
-                budget.event(&event)?;
+                let frame = budget.event(event)?;
                 context.check()?;
-                yield event;
+                yield frame;
             }
             while let Some(chunk) = body.next().await {
                 context.check()?;
@@ -1132,11 +1139,10 @@ impl Backend {
                 }
                 let complete = mode.complete();
                 if complete { mode.finish()?; }
-                for mut event in events {
+                for event in events {
                     context.check()?;
-                    if mode.direct() { budget.event(&event)?; }
-                    else { self.retain_event(&payload, &prepared, &mut event, &mut budget, &context)?; }
-                    yield event;
+                    yield if mode.direct() { budget.event(event)? }
+                    else { self.retain_event(&payload, &prepared, event, &mut budget, &context)? };
                 }
                 if complete { return; }
             }
@@ -1144,11 +1150,10 @@ impl Backend {
             self.recovery.observe(&prepared, &events, 0);
             held.extend(mode.batch(events)?);
             mode.finish()?;
-            for mut event in held {
+            for event in held {
                 context.check()?;
-                if mode.direct() { budget.event(&event)?; }
-                else { self.retain_event(&payload, &prepared, &mut event, &mut budget, &context)?; }
-                yield event;
+                yield if mode.direct() { budget.event(event)? }
+                else { self.retain_event(&payload, &prepared, event, &mut budget, &context)? };
             }
         });
         redacted_stream(stream, redaction)
@@ -1187,6 +1192,14 @@ impl Backend {
         payload: Value,
         ctx: RequestContext,
     ) -> Result<EventStream> {
+        Ok(stream::events(self.chat_frames(payload, ctx).await?))
+    }
+
+    pub(crate) async fn chat_frames(
+        self: Arc<Self>,
+        payload: Value,
+        ctx: RequestContext,
+    ) -> Result<FrameStream> {
         let guard = ctx.cancel_on_drop();
         let prepared = self
             .prepare(&payload, RequestKind::Chat { stream: true }, &ctx)
