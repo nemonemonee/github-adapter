@@ -736,6 +736,15 @@ impl Backend {
                     fields.remove("conversation");
                     fields.remove("previous_response_id");
                 }
+                if matches!(kind, RequestKind::Responses { .. })
+                    && let Some(Value::Array(hints)) = fields.get_mut("include")
+                    && !hints.is_empty()
+                {
+                    hints.retain(|hint| hint != "output.encrypted_content");
+                    if hints.is_empty() {
+                        fields.remove("include");
+                    }
+                }
                 validate_github_controls(&request, &model, kind)?;
             } else {
                 if alias.is_some() {

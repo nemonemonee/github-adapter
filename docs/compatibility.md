@@ -42,6 +42,9 @@ MAI does not share this cooldown.
 ## Boundaries
 
 - Personal mode does not emulate background Responses or a remote conversation store.
+- For GitHub Responses, the adapter omits only Codex's unsupported
+  `output.encrypted_content` include hint before dispatch or Chat translation.
+  `reasoning.encrypted_content`, other hints and input items keep their usual handling.
 - Chat translation requires complete tool call/result history. Unsupported encrypted
   state, hosted tools and message content fail rather than being silently discarded.
 - Claude-specific thinking budgets/history, non-text tool results, token-count

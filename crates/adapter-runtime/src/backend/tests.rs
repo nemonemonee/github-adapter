@@ -291,6 +291,10 @@ async fn mai_background_controls_remain_native_and_pending_handles_are_not_retai
         "/v1/responses" => {
             assert_eq!(request.json()["background"], true);
             assert_eq!(request.json()["conversation"], "remote_mai_conversation");
+            assert_eq!(
+                request.json()["include"],
+                json!(["output.encrypted_content"])
+            );
             Reply::json(json!({"id": "pending", "status": "queued", "output": [], "store": true}))
         }
         _ => panic!("unexpected MAI operation"),
@@ -308,6 +312,7 @@ async fn mai_background_controls_remain_native_and_pending_handles_are_not_retai
     .unwrap();
     let pending = backend.complete_responses(json!({
             "model": "m", "input": "x", "background": true, "conversation": "remote_mai_conversation",
+            "include": ["output.encrypted_content"],
         }), context()).await.unwrap();
     assert_eq!(pending["status"], "queued");
     assert_eq!(pending["store"], true);
@@ -612,12 +617,83 @@ async fn native_history_keeps_ciphertext_calls_and_complete_continuations() {
 }
 
 #[tokio::test]
+async fn github_native_responses_omit_only_the_codex_output_hint() {
+    let (fixture, backend) = github(vec![model("m", true)], |_, _| {
+        Reply::json(response("native", "done"))
+    })
+    .await;
+    let input = json!([
+        {"type":"reasoning","encrypted_content":"opaque","summary":[]},
+        {"role":"user","content":"output.encrypted_content"},
+    ]);
+    for include in [
+        json!([
+            "output.encrypted_content",
+            "reasoning.encrypted_content",
+            "message.output_text.logprobs",
+            "output.encrypted_content"
+        ]),
+        json!(["output.encrypted_content"]),
+        json!([]),
+    ] {
+        backend
+            .complete_responses(
+                json!({"model":"m","input":input,"include":include,"store":false}),
+                context(),
+            )
+            .await
+            .unwrap();
+    }
+    let calls = inference_requests(&fixture);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].json()["input"], input);
+    assert_eq!(
+        calls[0].json()["include"],
+        json!([
+            "reasoning.encrypted_content",
+            "message.output_text.logprobs"
+        ])
+    );
+    assert!(calls[1].json().get("include").is_none());
+    assert_eq!(calls[2].json()["include"], json!([]));
+}
+
+#[tokio::test]
+async fn github_bridge_still_rejects_other_includes_and_encrypted_input() {
+    let (fixture, backend) =
+        github(vec![model("chat", false)], |_, _| panic!("must not infer")).await;
+    for (input, include) in [
+        (
+            json!("text"),
+            json!(["output.encrypted_content", "message.output_text.logprobs"]),
+        ),
+        (json!("text"), json!(["output.encrypted_content", 1])),
+        (json!("text"), json!("output.encrypted_content")),
+        (
+            json!([{"type":"reasoning","encrypted_content":"opaque","summary":[]}]),
+            json!(["output.encrypted_content"]),
+        ),
+    ] {
+        let error = backend
+            .complete_responses(
+                json!({"model":"chat","input":input,"include":include}),
+                context(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 400);
+    }
+    assert!(inference_requests(&fixture).is_empty());
+}
+
+#[tokio::test]
 async fn chat_bridge_streams_real_fragments_waits_for_done_and_preserves_usage() {
     let gate = Arc::new(Notify::new());
     let waiter = gate.clone();
     let (fixture, backend) = github(vec![model("chat", false)], move |request, _| {
             assert_eq!(request.path, "/chat/completions");
             assert_eq!(request.json()["stream_options"], json!({"include_usage": true}));
+            assert!(request.json().get("include").is_none());
             assert_eq!(request.json()["max_tokens"], 100);
             let first = frames(&[
                 json!({"id": "chat_same", "choices": [{"index": 0, "delta": {"content": "Checking."}, "finish_reason": null}]}),
@@ -637,7 +713,8 @@ async fn chat_bridge_streams_real_fragments_waits_for_done_and_preserves_usage()
     let mut events = backend
         .clone()
         .stream_responses(
-            json!({"model": "chat", "input": "x", "max_output_tokens": 100}),
+            json!({"model": "chat", "input": "x", "max_output_tokens": 100,
+                "include": ["output.encrypted_content", "reasoning.encrypted_content"]}),
             context(),
         )
         .await
@@ -655,6 +732,14 @@ async fn chat_bridge_streams_real_fragments_waits_for_done_and_preserves_usage()
     assert_eq!(terminal["output"][1]["name"], "lookup");
     assert_eq!(terminal["output"][1]["arguments"], "{\"key\":1}");
     assert_eq!(terminal["usage"]["output_tokens"], 163);
+    let saved = backend
+        .history
+        .read(terminal["id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        saved.request["include"],
+        json!(["reasoning.encrypted_content"])
+    );
     assert_eq!(backend.history.statistics().unwrap()["entries"], 1);
     assert_eq!(inference_requests(&fixture).len(), 1);
 }
@@ -730,6 +815,10 @@ async fn direct_chat_multi_choice_streams_pass_through_and_require_all_finishes(
         assert_eq!(request.path, "/chat/completions");
         assert_eq!(request.headers["accept"], "text/event-stream");
         assert_eq!(request.headers["authorization"], "Bearer fixture-service");
+        assert_eq!(
+            request.json()["include"],
+            json!(["output.encrypted_content"])
+        );
         let mut body = frames(&source);
         body.extend_from_slice(b"data: [DONE]\n\n");
         Reply::raw(200, "text/event-stream", body)
@@ -738,7 +827,8 @@ async fn direct_chat_multi_choice_streams_pass_through_and_require_all_finishes(
     let events = backend
         .clone()
         .stream_chat(
-            json!({"model": "chat", "messages": [{"role": "user", "content": "x"}]}),
+            json!({"model": "chat", "messages": [{"role": "user", "content": "x"}],
+                "include": ["output.encrypted_content"]}),
             context(),
         )
         .await
