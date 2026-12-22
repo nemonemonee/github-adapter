@@ -1,0 +1,99 @@
+//! An exact personal GitHub ID, never a fallback, implicit fast tier or alias.
+use crate::wire::{absent, contains, field, same, starts, tag, Tokens};
+
+fn begins(value: &[u8], lower: &[u8]) -> bool {
+    if value.len() < lower.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < lower.len() {
+        let ch = value[i];
+        let ascii = if ch >= b'A' && ch <= b'Z' { ch + 32 } else { ch };
+        if ascii != lower[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn selectable(id: &[u8]) -> bool {
+    if id.len() < 3 || !starts(id, b'"') {
+        return false;
+    }
+    // This lab supports simple ASCII slugs. Never reinterpret a display label
+    // or an escaped or whitespace-padded spelling as an authorized ID.
+    let mut i = 1;
+    while i < id.len() - 1 {
+        if id[i] <= 32 || id[i] >= 127 || id[i] == b'\\' {
+            return false;
+        }
+        i += 1;
+    }
+    !begins(id, b"\"mai-") && !begins(id, b"\"codex-auto-review\"")
+}
+
+fn visible(name: &[u8]) -> bool {
+    if name.len() == 0 {
+        return true;
+    }
+    if !starts(name, b'"') {
+        return false;
+    }
+    let mut i = 1;
+    while i < name.len() && name[i] == b' ' {
+        i += 1;
+    }
+    let suffix = &name[i..];
+    // An ambiguous leading escape is not a routable display name.
+    !starts(suffix, b'\\') && !begins(suffix, b"mai ") && !begins(suffix, b"mai-")
+}
+
+pub fn effort(levels: &[u8], requested: &[u8]) -> bool {
+    let mut known = Tokens::new(b"[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]");
+    loop {
+        let level = known.next();
+        if level.len() == 0 {
+            return false;
+        }
+        if (absent(requested) || same(level, requested)) && contains(levels, level) {
+            return true;
+        }
+    }
+}
+
+fn enabled(card: &[u8]) -> bool {
+    let policy = field(card, b"policy");
+    let state = field(policy, b"state");
+    let kind = field(field(card, b"capabilities"), b"type");
+    same(field(card, b"model_picker_enabled"), b"true")
+        && (absent(policy) || starts(policy, b'{'))
+        && (absent(state) || tag(state, b"enabled"))
+        && (absent(kind) || tag(kind, b"chat"))
+}
+
+pub fn capabilities<'a>(catalog: &'a [u8], id: &[u8]) -> &'a [u8] {
+    if !selectable(id) {
+        return b"";
+    }
+    let mut cards = Tokens::new(field(catalog, b"data"));
+    let mut chosen: &[u8] = b"";
+    loop {
+        let card = cards.next();
+        if card.len() == 0 {
+            return chosen;
+        }
+        if !same(field(card, b"id"), id) || !enabled(card) {
+            continue;
+        }
+        let paths = field(card, b"supported_endpoints");
+        let caps = field(card, b"capabilities");
+        let features = field(caps, b"supports");
+        if chosen.len() != 0 || !visible(field(card, b"name"))
+            || !(contains(paths, b"\"/responses\"") || contains(paths, b"\"/v1/responses\""))
+            || !same(field(features, b"tool_calls"), b"true") {
+            return b"";
+        }
+        chosen = caps;
+    }
+}

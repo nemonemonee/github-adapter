@@ -1,0 +1,125 @@
+//! One trusted fixture turn per process. The host owns HTTP and framing;
+//! only these two operations touch the outside world (stdin and stdout).
+#![targets("x86_64-linux")]
+
+mod deltas;
+mod policy;
+mod identities;
+mod models;
+mod wire;
+mod request;
+mod stream;
+
+use std::os::linux;
+use wire::{same, Record};
+
+#[derive(Drop)]
+struct Input {
+    page: [u8; 4096],
+    pos: usize,
+    end: usize,
+}
+
+impl Input {
+    /// An empty record is reserved for EOF. An incomplete record is an error,
+    /// even if it ends immediately after the final closing brace.
+    #[unconfined]
+    fn line(&mut self, dest: &mut [u8]) -> Option<usize> {
+        let mut used = 0;
+        loop {
+            if self.pos == self.end {
+                let n = linux::read(0, &mut self.page);
+                if n == -4 {
+                    continue;
+                }
+                if n == 0 && used == 0 {
+                    return Some(0);
+                }
+                if n <= 0 || n > 4096 {
+                    return None;
+                }
+                self.pos = 0;
+                self.end = n as usize;
+            }
+            let ch = self.page[self.pos];
+            self.pos += 1;
+            if ch == b'\n' && used > 0 {
+                return Some(used);
+            }
+            if ch < 32 || used >= dest.len() {
+                return None;
+            }
+            dest[used] = ch;
+            used += 1;
+        }
+    }
+}
+
+#[unconfined]
+fn send(out: &mut Record<'_>) -> bool {
+    out.append(b"\n");
+    if !out.valid {
+        return false;
+    }
+    let mut pos = 0;
+    while pos < out.len {
+        let n = linux::write(1, &out.data[pos..out.len]);
+        if n == -4 {
+            continue;
+        }
+        if n <= 0 || n as usize > out.len - pos {
+            return false;
+        }
+        pos += n as usize;
+    }
+    out.len = 0;
+    true
+}
+
+#[unconfined]
+fn dispatch(input: &mut Input, row: &mut [u8], out: &mut Record<'_>) -> bool {
+    let mut catalog = [0u8; 65536];
+    let size = match input.line(&mut catalog) { Some(n) => n, None => return false };
+    let len = match input.line(row) { Some(n) => n, None => return false };
+    request::prepare(&catalog[..size], &row[..len], out) && send(out)
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut input = Input { page: [0; 4096], pos: 0, end: 0 };
+    let mut row = [0u8; 65536];
+    let mut storage = [0u8; 131073];
+    let mut out = Record::new(&mut storage);
+    if !dispatch(&mut input, &mut row, &mut out) {
+        return 1;
+    }
+
+    let mut snapshots = [0u8; 65536];
+    let mut deltas = [0u8; 65536];
+    let mut state = stream::Stream::new(&mut snapshots, &mut deltas);
+    let mut pending = false;
+    loop {
+        let count = match input.line(&mut row) { Some(n) => n, None => return 2 };
+        let event = &row[..count];
+        let sealed = same(event, b".");
+        if count == 0 || sealed {
+            // End of input by itself can also mean cancellation. Only a seal
+            // followed immediately by EOF may release the staged terminal.
+            let eof = count == 0 || match input.line(&mut row) { Some(0) => true, _ => false };
+            if policy::release(pending, sealed, eof) && send(&mut out) {
+                return 0;
+            }
+            return 2;
+        }
+        match state.accept(pending, event, &mut out) {
+            stream::Step::Reject => return 3,
+            stream::Step::Remember => {}
+            stream::Step::Hold => pending = true,
+            stream::Step::Forward => {
+                if !send(&mut out) {
+                    return 4;
+                }
+            }
+        }
+    }
+}

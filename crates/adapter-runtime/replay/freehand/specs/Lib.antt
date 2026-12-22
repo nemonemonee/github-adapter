@@ -1,0 +1,59 @@
+-- A pending terminal is only a candidate. A host that lost its network peer
+-- might also close the pipe. Neither the seal nor physical EOF suffices alone.
+from Prim.Native.Nat use ℕ, ◌≤◌
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub release : Bool → Bool → Bool → Bool
+release pending sealed eof = pending && sealed && eof
+
+pub publication : (pending sealed eof : Bool) →
+    (release pending sealed eof ≡ true) ↔
+    ((pending ≡ true) × (sealed ≡ true) × (eof ≡ true))
+publication pending sealed eof = (λ h. grind, λ h. grind)
+
+pub cancelled : (pending : Bool) → release pending false true ≡ false
+cancelled false = refl
+cancelled true = refl
+
+-- A receipt in a terminal is authoritative, even if a snapshot held another.
+abbrev pub restore : Bool → Bool → Bool → Bool
+restore reasoning saved missing = reasoning && saved && missing
+
+pub authoritative : (reasoning saved : Bool) → restore reasoning saved false ≡ false
+authoritative reasoning saved = grind
+
+pub recover_exactly : (reasoning saved missing : Bool) →
+    (restore reasoning saved missing ≡ true) ↔
+    ((reasoning ≡ true) × (saved ≡ true) × (missing ≡ true))
+recover_exactly reasoning saved missing = (λ h. grind, λ h. grind)
+
+-- Each observation reports the minimum output length covering that index.
+-- Repeated and out-of-order snapshots cannot justify a truncated terminal.
+abbrev pub extend : ℕ → ℕ → ℕ
+extend required size = cond (ltb required size) size required
+
+pub duplicate : (needed size : ℕ) → extend (extend needed size) size ≡ extend needed size
+duplicate needed size = grind
+
+pub exchange : (needed a b : ℕ) → extend (extend needed a) b ≡ extend (extend needed b) a
+exchange needed a b = grind
+
+abbrev pub demand : ℕ → List ℕ → ℕ
+demand n [] = n
+demand n (s ∷ rest) = demand (extend n s) rest
+
+abbrev pub covered : ℕ → List ℕ → Type 0
+covered limit [] = 0 ≤ limit
+covered limit (s ∷ rest) = (s ≤ limit) × covered limit rest
+
+pub coverage : (needed limit : ℕ) (observed : List ℕ) →
+    (demand needed observed ≤ limit) ↔ ((needed ≤ limit) × covered limit observed)
+coverage needed limit [] = (λ h. (h, omega), λ h. h.0)
+coverage needed limit (s ∷ rest) =
+    (λ h. let next = (coverage (extend needed s) limit rest).0 h in
+          (grind, (grind, next.1)),
+     λ h. (coverage (extend needed s) limit rest).1 (grind, h.1.1))

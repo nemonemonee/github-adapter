@@ -1,0 +1,43 @@
+//! Track both domains: a unique item ID does not imply a unique tool call.
+//! Borrow slices from the final record instead of copying the names or IDs.
+use crate::wire::{absent, field, same, starts, tag};
+
+#[derive(Clone, Copy)]
+pub struct Identity<'a> {
+    item: &'a [u8],
+    call: &'a [u8],
+}
+
+fn nonempty(value: &[u8]) -> bool {
+    starts(value, b'"') && value.len() > 2
+}
+
+impl<'a> Identity<'a> {
+    pub fn empty() -> Self {
+        Self { item: b"", call: b"" }
+    }
+
+    // Only the preceding slots own IDs. Different calls may request the
+    // same tool with the very same arguments, but not under the same ID.
+    pub fn claim(seen: &mut [Self], at: usize, item: &'a [u8]) -> bool {
+        let kind = field(item, b"type");
+        let id = field(item, b"id");
+        let call = field(item, b"call_id");
+        if at >= seen.len() || !nonempty(kind) || (id.len() != 0 && !nonempty(id)) {
+            return false;
+        }
+        if tag(kind, b"function_call") && (!nonempty(call)
+            || !nonempty(field(item, b"name")) || !starts(field(item, b"arguments"), b'"')) {
+            return false;
+        }
+        let mut i = 0;
+        while i < at {
+            if (!absent(id) && same(seen[i].item, id)) || (!absent(call) && same(seen[i].call, call)) {
+                return false;
+            }
+            i += 1;
+        }
+        seen[at] = Self { item: id, call };
+        true
+    }
+}

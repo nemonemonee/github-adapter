@@ -1,0 +1,153 @@
+//! Each output has one arguments channel or up to 64 text channels. Record
+//! contiguous fragments once. Alternating calls create runs, not new copies
+//! of the prefix on every delta. The host uses identical canonical string
+//! escaping for each fragment and for the final value.
+use crate::wire::{field, index, same, starts, tag, Record, Tokens};
+
+const ARGUMENTS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct Run {
+    slot: usize,
+    part: usize,
+    start: usize,
+    end: usize,
+    closed: bool,
+}
+
+#[derive(Drop)]
+pub struct Deltas<'a> {
+    bytes: Record<'a>,
+    runs: [Run; 256],
+    count: usize,
+}
+
+fn final_value(item: &[u8], part: usize) -> &[u8] {
+    let kind = field(item, b"type");
+    if part == ARGUMENTS && tag(kind, b"function_call") {
+        return field(item, b"arguments");
+    }
+    if part == ARGUMENTS || !tag(kind, b"message") {
+        return b"";
+    }
+    let mut content = Tokens::new(field(item, b"content"));
+    let mut i = 0;
+    while i < part {
+        content.next();
+        i += 1;
+    }
+    let value = content.next();
+    if !tag(field(value, b"type"), b"output_text") {
+        return b"";
+    }
+    field(value, b"text")
+}
+
+impl<'a> Deltas<'a> {
+    pub fn new(storage: &'a mut [u8]) -> Self {
+        let empty = Run { slot: 0, part: 0, start: 0, end: 0, closed: false };
+        Self { bytes: Record::new(storage), runs: [empty; 256], count: 0 }
+    }
+
+    // Match the entire string, not just a prefix of a final tool argument.
+    fn agrees(&self, slot: usize, part: usize, token: &[u8]) -> bool {
+        if token.len() < 2 || !starts(token, b'"') {
+            return false;
+        }
+        let mut pos = 1;
+        let mut i = 0;
+        while i < self.count {
+            let r = self.runs[i];
+            if r.slot == slot && r.part == part {
+                let bytes = &self.bytes.data[r.start..r.end];
+                if bytes.len() > token.len() - pos || !same(&token[pos..pos + bytes.len()], bytes) {
+                    return false;
+                }
+                pos += bytes.len();
+            }
+            i += 1;
+        }
+        pos == token.len() - 1
+    }
+
+    pub fn matches(&self, slot: usize, item: &[u8]) -> bool {
+        let mut checked = [false; 65];
+        let mut i = 0;
+        while i < self.count {
+            let r = self.runs[i];
+            if r.slot == slot && !checked[r.part] {
+                if !self.agrees(slot, r.part, final_value(item, r.part)) {
+                    return false;
+                }
+                checked[r.part] = true;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn push(&mut self, slot: usize, part: usize, token: &[u8], done: bool) -> bool {
+        if token.len() < 2 || !starts(token, b'"') {
+            return false;
+        }
+        let mut i = self.count;
+        while i > 0 {
+            i -= 1;
+            let previous = self.runs[i];
+            if previous.slot == slot && previous.part == part {
+                if done {
+                    self.runs[i].closed = true;
+                    return self.agrees(slot, part, token);
+                }
+                if previous.closed {
+                    return false;
+                }
+                if i + 1 == self.count {
+                    self.bytes.append(&token[1..token.len() - 1]);
+                    self.runs[i].end = self.bytes.len;
+                    return self.bytes.valid;
+                }
+                break;
+            }
+        }
+        if !done && token.len() == 2 {
+            return true;
+        }
+        if self.count == self.runs.len() {
+            return false;
+        }
+        let start = self.bytes.len;
+        self.bytes.append(&token[1..token.len() - 1]);
+        self.runs[self.count] = Run { slot, part, start, end: self.bytes.len, closed: done };
+        self.count += 1;
+        self.bytes.valid
+    }
+
+    pub fn observe(&mut self, kind: &[u8], event: &[u8], slot: usize, closed: bool) -> bool {
+        let arguments = tag(kind, b"response.function_call_arguments.delta");
+        let args_done = tag(kind, b"response.function_call_arguments.done");
+        let text = tag(kind, b"response.output_text.delta");
+        let text_done = tag(kind, b"response.output_text.done");
+        if !(arguments || args_done || text || text_done) {
+            return true;
+        }
+        if slot >= 64 || (closed && (arguments || text)) {
+            return false;
+        }
+        let mut part = ARGUMENTS;
+        if text || text_done {
+            part = index(field(event, b"content_index"), ARGUMENTS);
+            if part == ARGUMENTS {
+                return false;
+            }
+        }
+        let token = if args_done {
+            field(event, b"arguments")
+        } else if text_done {
+            field(event, b"text")
+        } else {
+            field(event, b"delta")
+        };
+        self.push(slot, part, token, args_done || text_done)
+    }
+}

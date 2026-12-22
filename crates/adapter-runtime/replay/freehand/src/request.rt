@@ -1,0 +1,181 @@
+//! Inspect control fields at the root only. The transcript, schemas, cache key,
+//! and opaque values are copied as whole tokens. Never send a partial request.
+use crate::models;
+use crate::wire::{absent, boolean, field, index, same, starts, tag, Record, Tokens};
+
+fn valid_input(value: &[u8]) -> bool {
+    if starts(value, b'"') {
+        return true;
+    }
+    if !starts(value, b'[') {
+        return false;
+    }
+    let mut items = Tokens::new(value);
+    loop {
+        let item = items.next();
+        if item.len() == 0 {
+            return true;
+        }
+        if !starts(item, b'{') {
+            return false;
+        }
+    }
+}
+
+fn hosted_image(tool: &[u8]) -> bool {
+    let kind = field(tool, b"type");
+    if tag(kind, b"function") {
+        let inner = field(tool, b"function");
+        let function = if inner.len() == 0 { tool } else { inner };
+        let name = field(function, b"name");
+        return tag(name, b"image_gen.imagegen")
+            || (tag(field(function, b"namespace"), b"image_gen") && tag(name, b"imagegen"));
+    }
+    tag(kind, b"image_gen") || tag(kind, b"image_generation")
+        || (tag(kind, b"namespace") && tag(field(tool, b"name"), b"image_gen"))
+}
+
+fn permitted(choice: &[u8]) -> bool {
+    if hosted_image(choice) {
+        return false;
+    }
+    if !tag(field(choice, b"type"), b"allowed_tools") {
+        return true;
+    }
+    let mut allowed = Tokens::new(field(choice, b"tools"));
+    loop {
+        let tool = allowed.next();
+        if tool.len() == 0 {
+            return true;
+        }
+        if hosted_image(tool) {
+            return false;
+        }
+    }
+}
+
+// Preserve order. Dropping the last unsupported include hint removes that
+// key; dropping the last unavailable tool preserves an empty tools array.
+fn filtered(out: &mut Record<'_>, key: &[u8], array: &[u8], required: bool) -> bool {
+    let tools = tag(key, b"tools");
+    if !starts(array, b'[') {
+        return false;
+    }
+    let mut items = Tokens::new(array);
+    let mut kept = false;
+    loop {
+        let item = items.next();
+        if item.len() == 0 {
+            break;
+        }
+        if tools {
+            if !starts(item, b'{') {
+                return false;
+            }
+            if hosted_image(item) {
+                continue;
+            }
+        } else if tag(item, b"output.encrypted_content") {
+            continue;
+        }
+        if kept {
+            out.append(b",");
+        } else {
+            out.member(key);
+            out.append(b"[");
+        }
+        out.append(item);
+        kept = true;
+    }
+    if kept {
+        out.append(b"]");
+    } else if tools || array.len() == 2 {
+        if tools && required && array.len() > 2 {
+            return false;
+        }
+        out.pair(key, b"[]");
+    }
+    true
+}
+
+// None: a forwarded field. Some: a local control, either consumed or rejected.
+fn control(key: &[u8], value: &[u8]) -> Option<bool> {
+    if tag(key, b"stream") {
+        return Some(boolean(value));
+    }
+    if tag(key, b"store") || tag(key, b"background") {
+        return Some(absent(value) || same(value, b"false"));
+    }
+    if tag(key, b"service_tier") {
+        return Some(absent(value) || tag(value, b"auto") || tag(value, b"default"));
+    }
+    if tag(key, b"conversation") || tag(key, b"previous_response_id") {
+        return Some(absent(value));
+    }
+    None
+}
+
+pub fn prepare(catalog: &[u8], body: &[u8], out: &mut Record<'_>) -> bool {
+    let caps = models::capabilities(catalog, field(body, b"model"));
+    if caps.len() == 0 {
+        return false;
+    }
+    let features = field(caps, b"supports");
+    let levels = field(features, b"reasoning_effort");
+    let parallel = same(field(features, b"parallel_tool_calls"), b"true");
+    let limit = field(field(caps, b"limits"), b"max_output_tokens");
+    let choice = field(body, b"tool_choice");
+    if !permitted(choice) {
+        return false;
+    }
+    let mut fields = Tokens::new(body);
+    let mut input = false;
+    let mut effort: &[u8] = b"";
+    out.append(b"{\"stream\":true");
+    loop {
+        let key = fields.next();
+        if key.len() == 0 {
+            break;
+        }
+        let value = fields.next();
+        match control(key, value) {
+            Some(true) => continue,
+            Some(false) => return false,
+            None => {}
+        }
+        if tag(key, b"tools") || tag(key, b"include") {
+            if !filtered(out, key, value, tag(choice, b"required")) {
+                return false;
+            }
+            continue;
+        }
+        let mut send = value;
+        if tag(key, b"input") {
+            input = valid_input(value);
+        } else if tag(key, b"reasoning") {
+            if !absent(value) && !starts(value, b'{') {
+                return false;
+            }
+            effort = field(value, b"effort");
+        } else if tag(key, b"parallel_tool_calls") {
+            if !boolean(value) {
+                return false;
+            }
+            if !parallel && same(value, b"true") {
+                send = b"false";
+            }
+        } else if tag(key, b"max_output_tokens") && !absent(value) {
+            let requested = index(value, usize::MAX);
+            let maximum = index(limit, usize::MAX);
+            if requested == 0 || requested == usize::MAX || maximum == 0 {
+                return false;
+            }
+            if requested > maximum {
+                send = limit;
+            }
+        }
+        out.pair(key, send);
+    }
+    out.append(b"}");
+    out.valid && input && models::effort(levels, effort)
+}

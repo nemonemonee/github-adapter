@@ -1,0 +1,184 @@
+//! Borrow JSON values from a trusted, compact record. The host validates JSON,
+//! forbids duplicate keys, and normalizes escaping. This is not a JSON parser.
+//! Scanning instead of decoding preserves unknown fields and opaque strings.
+use replay::{Gate, ReplayPolicy};
+
+pub fn same(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn starts(value: &[u8], first: u8) -> bool {
+    value.len() != 0 && value[0] == first
+}
+
+/// Match an ASCII protocol tag, never a piece of user-provided text.
+pub fn tag(token: &[u8], value: &[u8]) -> bool {
+    token.len() >= 2 && token[0] == b'"' && same(&token[1..token.len() - 1], value)
+}
+
+pub fn boolean(value: &[u8]) -> bool {
+    absent(value) || same(value, b"true") || same(value, b"false")
+}
+
+pub fn absent(value: &[u8]) -> bool {
+    value.len() == 0 || same(value, b"null")
+}
+
+/// Index, or the exclusive bound if absent, malformed or out of range.
+pub fn index(number: &[u8], bound: usize) -> usize {
+    if number.len() == 0 {
+        return bound;
+    }
+    let mut i = 0;
+    let mut n = 0usize;
+    while i < number.len() {
+        let digit = number[i];
+        if digit < b'0' || digit > b'9' || n > (usize::MAX - 9) / 10 {
+            return bound;
+        }
+        n = n * 10 + (digit - b'0') as usize;
+        if n >= bound {
+            return bound;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn boundary(data: &[u8], at: usize) -> usize {
+    let mut i = at;
+    let mut nested = 0usize;
+    let mut quoted = false;
+    while i < data.len() {
+        let ch = data[i];
+        if quoted && ch == b'\\' && i + 1 < data.len() {
+            i += 1;
+        } else if ch == b'"' {
+            quoted = !quoted;
+        } else if !quoted {
+            if ch == b'{' || ch == b'[' {
+                nested += 1;
+            } else if ch == b'}' || ch == b']' {
+                if nested == 0 {
+                    return i;
+                }
+                nested -= 1;
+            } else if nested == 0 && (ch == b',' || ch == b':') {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Each array element is one token; each object member is a key and a value.
+/// The empty slice means end. Even an empty JSON string has two quote bytes.
+#[derive(Clone, Copy)]
+pub struct Tokens<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Tokens<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 1 }
+    }
+
+    pub fn next(&mut self) -> &'a [u8] {
+        let start = self.pos;
+        if start >= self.data.len() {
+            return b"";
+        }
+        let stop = boundary(self.data, start);
+        if stop < self.data.len() {
+            self.pos = stop + 1;
+            return &self.data[start..stop];
+        }
+        self.pos = stop;
+        b""
+    }
+}
+
+pub fn field<'a>(object: &'a [u8], name: &[u8]) -> &'a [u8] {
+    if !starts(object, b'{') {
+        return b"";
+    }
+    let mut fields = Tokens::new(object);
+    loop {
+        let key = fields.next();
+        if key.len() == 0 {
+            return b"";
+        }
+        if tag(key, name) {
+            return fields.next();
+        }
+        fields.next();
+    }
+}
+
+pub fn contains(array: &[u8], value: &[u8]) -> bool {
+    if !starts(array, b'[') {
+        return false;
+    }
+    let mut items = Tokens::new(array);
+    loop {
+        let item = items.next();
+        if item.len() == 0 {
+            return false;
+        }
+        if same(item, value) {
+            return true;
+        }
+    }
+}
+
+/// Stage a whole record. No partial request or terminal is sent on overflow.
+#[derive(Drop)]
+pub struct Record<'a> {
+    pub data: &'a mut [u8],
+    pub len: usize,
+    pub valid: bool,
+}
+
+impl<'a> Record<'a> {
+    pub fn new(data: &'a mut [u8]) -> Self {
+        Self { data, len: 0, valid: true }
+    }
+
+    pub fn append(&mut self, bytes: &[u8]) {
+        if !self.valid || !Gate::fits(self.len, bytes.len(), self.data.len()) {
+            self.valid = false;
+            return;
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            self.data[self.len + i] = bytes[i];
+            i += 1;
+        }
+        self.len += bytes.len();
+    }
+
+    pub fn member(&mut self, key: &[u8]) {
+        if self.len > 0 && self.data[self.len - 1] != b'{' {
+            self.append(b",");
+        }
+        self.append(key);
+        self.append(b":");
+    }
+
+    pub fn pair(&mut self, key: &[u8], value: &[u8]) {
+        self.member(key);
+        self.append(value);
+    }
+}
