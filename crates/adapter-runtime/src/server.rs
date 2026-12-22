@@ -330,8 +330,8 @@ async fn payload(request: Request<Body>, options: &ServerOptions) -> Result<Valu
     }
     let maximum = options.max_request_bytes;
     let body = match encoding.as_str() {
-        "" | "identity" => bytes.to_vec(),
-        "zstd" => tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        "" | "identity" => bytes,
+        "zstd" => tokio::task::spawn_blocking(move || -> Result<Bytes> {
             let mut decoder = zstd::stream::read::Decoder::new(bytes.as_ref())
                 .map_err(|_| AdapterError::invalid("Invalid zstd request body."))?;
             decoder
@@ -349,7 +349,7 @@ async fn payload(request: Request<Body>, options: &ServerOptions) -> Result<Valu
                     "The decoded request exceeds the local byte limit.",
                 ));
             }
-            Ok(decoded)
+            Ok(Bytes::from(decoded))
         })
         .await
         .map_err(|_| {

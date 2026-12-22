@@ -1,0 +1,194 @@
+//! Send exactly one HTTP request on the selected binding. Recovery, if eligible,
+//! prepares a new body; it never changes the account, endpoint, or protocol.
+
+use super::{Backend, Binding, Prepared};
+use crate::context::RequestContext;
+use crate::{rate_limit, transport};
+use adapter_protocol::{AdapterError, Result};
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::{RequestBuilder, Response};
+
+pub(super) enum Operation<'a> {
+    Health(&'a Binding),
+    Models(&'a Binding),
+    Inference(&'a mut Prepared),
+}
+
+impl Operation<'_> {
+    fn binding(&self) -> &Binding {
+        match self {
+            Self::Health(binding) | Self::Models(binding) => binding,
+            Self::Inference(prepared) => &prepared.binding,
+        }
+    }
+
+    fn request(&mut self, context: &RequestContext) -> Result<RequestBuilder> {
+        let binding = self.binding();
+        let path = match &*self {
+            Self::Health(_) => "/",
+            Self::Models(_) if binding.github() => "/models",
+            Self::Models(_) => "/v1/models",
+            Self::Inference(p) => match (binding.github(), p.native) {
+                (true, true) => "/responses",
+                (true, false) => "/chat/completions",
+                (false, true) => "/v1/responses",
+                (false, false) => "/v1/chat/completions",
+            },
+        };
+        let url = transport::append_path(binding.endpoint(), path)?;
+        let request = match self {
+            Self::Health(_) | Self::Models(_) => binding
+                .client()
+                .get(url)
+                .header(ACCEPT, "application/json")
+                .timeout(transport::timeout(
+                    context,
+                    Some(transport::CONTROL_TIMEOUT),
+                )?),
+            Self::Inference(prepared) => {
+                let body = std::mem::take(&mut prepared.outgoing.body);
+                if body.is_empty() {
+                    return Err(AdapterError::upstream(
+                        "The inference request was already sent.",
+                    ));
+                }
+                // Accept reflects the client request. GitHub may require a streaming
+                // body even for JSON clients; native_value consumes either format.
+                prepared
+                    .binding
+                    .client()
+                    .post(url)
+                    .header(
+                        ACCEPT,
+                        if prepared.kind.stream() {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        },
+                    )
+                    .header(CONTENT_TYPE, "application/json")
+                    .timeout(transport::timeout(context, None)?)
+                    .body(body)
+            }
+        };
+        self.authorize(request.header(ACCEPT_ENCODING, "identity"))
+    }
+
+    fn authorize(&self, mut request: RequestBuilder) -> Result<RequestBuilder> {
+        let Binding::Github { auth, session } = self.binding() else {
+            return Ok(request);
+        };
+        session.check()?;
+        auth.cooldown.check()?;
+        let mut initiator = "user";
+        if let Self::Inference(prepared) = self {
+            if !prepared.native {
+                initiator = prepared.outgoing.initiator;
+            }
+            if prepared.outgoing.vision {
+                request = request.header("Copilot-Vision-Request", "true");
+            }
+        }
+        Ok(request
+            .header(AUTHORIZATION, transport::bearer("Bearer", session.token())?)
+            .header(
+                "User-Agent",
+                format!("GitHubCopilotChat/0.26.7 {}", transport::USER_AGENT),
+            )
+            .header("Copilot-Integration-Id", "vscode-chat")
+            .header("Editor-Version", "vscode/1.137.0")
+            .header("Editor-Plugin-Version", "copilot-chat/0.26.7")
+            .header("Openai-Intent", "conversation-panel")
+            .header("X-GitHub-Api-Version", "2025-04-01")
+            .header("X-Vscode-User-Agent-Library-Version", "electron-fetch")
+            .header("X-Request-Id", transport::request_id())
+            .header("X-Initiator", initiator))
+    }
+}
+
+impl Backend {
+    pub(super) async fn open(
+        &self,
+        mut operation: Operation<'_>,
+        context: &RequestContext,
+    ) -> Result<Response> {
+        context.check()?;
+        let redaction = operation.binding().redaction();
+        let result = async {
+            let request = operation.request(context)?;
+            let provider = if operation.binding().github() {
+                "Personal Copilot"
+            } else {
+                "MAI"
+            };
+            let response = transport::send(request, context, provider).await?;
+            if let Operation::Inference(prepared) = &mut operation {
+                prepared
+                    .trace
+                    .set_request_id(response.headers(), &redaction);
+            }
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            let status = response.status().as_u16();
+            if status == 401
+                && let Binding::Github { auth, session } = operation.binding()
+            {
+                auth.invalidate(session)?;
+            }
+            if matches!(status, 401 | 403)
+                && matches!(operation, Operation::Models(Binding::Github { .. }))
+            {
+                // A rejected catalog is authoritative even if its error body stalls.
+                if let Ok(mut display) = self.display_catalog.write() {
+                    *display = None;
+                }
+                context.check()?;
+                return Err(upstream_error(status));
+            }
+            let mut error;
+            let payload = if status == 429 {
+                error = rate_limit::upstream(
+                    response.headers(),
+                    "The selected upstream returned HTTP 429.",
+                );
+                if let Binding::Github { auth, .. } = operation.binding() {
+                    auth.cooldown.record(error.retry_after);
+                }
+                rate_limit::details(response, context).await?
+            } else {
+                error = upstream_error(status);
+                transport::read_json(
+                    response,
+                    context,
+                    transport::AUTH_BYTES,
+                    "Selected upstream",
+                )
+                .await?
+            };
+            if let Operation::Inference(prepared) = operation
+                && prepared.native
+            {
+                self.recovery.observe_failure(
+                    &mut prepared.trace,
+                    &prepared.route.model,
+                    "http_error",
+                    &payload,
+                    &redaction,
+                );
+            }
+            error.message = transport::message(&payload, &error.message);
+            Err(error)
+        }
+        .await;
+        result.map_err(|error| redaction.error(error))
+    }
+}
+
+fn upstream_error(status: u16) -> AdapterError {
+    AdapterError::new(
+        transport::error_status(status),
+        "upstream_error",
+        format!("The selected upstream returned HTTP {status}."),
+    )
+}

@@ -3,8 +3,15 @@ use serde_json::{Value, json};
 use crate::error::{AdapterError, Result};
 
 pub fn request(value: &Value) -> Result<Value> {
+    let mut request = value.clone();
+    prepare(&mut request)?;
+    Ok(request)
+}
+
+/// Use the caller's input buffer for a compaction rather than cloning every item.
+pub fn prepare(value: &mut Value) -> Result<()> {
     let source = value
-        .as_object()
+        .as_object_mut()
         .ok_or_else(|| AdapterError::invalid("A compaction request must be an object."))?;
     match source.get("stream") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => {}
@@ -14,9 +21,9 @@ pub fn request(value: &Value) -> Result<Value> {
             ));
         }
     }
-    let mut items = match source.get("input") {
+    let mut items = match source.get_mut("input") {
         Some(Value::String(text)) => vec![json!({"role": "user", "content": text})],
-        Some(Value::Array(items)) if items.iter().all(Value::is_object) => items.clone(),
+        Some(Value::Array(items)) if items.iter().all(Value::is_object) => std::mem::take(items),
         None => Vec::new(),
         _ => {
             return Err(AdapterError::invalid(
@@ -31,10 +38,9 @@ pub fn request(value: &Value) -> Result<Value> {
         ));
     }
     items.push(json!({"type": "compaction_trigger"}));
-    let mut result = source.clone();
-    result.insert("input".into(), Value::Array(items));
-    result.insert("stream".into(), Value::Bool(false));
-    Ok(Value::Object(result))
+    source.insert("input".into(), Value::Array(items));
+    source.insert("stream".into(), Value::Bool(false));
+    Ok(())
 }
 
 pub fn response(value: &Value) -> Result<Value> {

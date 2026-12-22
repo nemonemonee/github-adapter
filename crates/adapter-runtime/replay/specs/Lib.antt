@@ -1,0 +1,136 @@
+-- Zero is closed. An open window carries the remaining byte budget plus one.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub advance : ℕ → ℕ → Bool → ℕ
+advance credit bytes output = cond output 0 (credit - bytes)
+
+abbrev pub permits : ℕ → ℕ → Bool
+permits credit status = not (eqb credit 0) &&
+    (eqb status 400 || eqb status 422 || eqb status 500 || eqb status 502)
+
+-- No event can restore eligibility, even an empty comment after a tool call.
+pub closed : (bytes : ℕ) (output : Bool) → advance 0 bytes output ≡ 0
+closed bytes false = omega
+closed bytes true = refl
+
+pub output_closes : (credit bytes status : ℕ) → permits (advance credit bytes true) status ≡ false
+output_closes credit bytes status = refl
+
+-- The result must not depend on network or decompression chunk boundaries.
+pub split : (credit a b : ℕ) (x y : Bool) →
+    advance (advance credit a x) b y ≡ advance credit (a + b) (x || y)
+split credit a b false false = omega
+split credit a b false true = refl
+split credit a b true false = omega
+split credit a b true true = refl
+
+pub within_budget : (limit bytes : ℕ) → (0 < advance (limit + 1) bytes false) ↔ (bytes ≤ limit)
+within_budget limit bytes = (λ h. omega, λ h. omega)
+
+abbrev pub listed : ℕ → Type 0
+listed status = (status ≡ 400) ⊎ (status ≡ 422) ⊎ (status ≡ 500) ⊎ (status ≡ 502)
+
+pub eligible : (credit status : ℕ) → (permits credit status ≡ true) ↔
+    ((0 < credit) × listed status)
+eligible credit status = (λ h. grind, λ h. grind)
+
+-- Compare streaming and buffered evaluation of any finite upstream trace.
+abbrev pub Chunk : Type 0
+Chunk = ℕ × Bool
+
+abbrev pub run : ℕ → List Chunk → ℕ
+run credit [] = credit
+run credit (c ∷ cs) = run (advance credit c.0 c.1) cs
+
+abbrev pub collect : List Chunk → Chunk
+collect [] = (0, false)
+collect (c ∷ cs) = (c.0 + (collect cs).0, c.1 || (collect cs).1)
+
+summarize : (credit : ℕ) (cs : List Chunk) →
+    run credit cs ≡ advance credit (collect cs).0 (collect cs).1
+summarize credit [] = omega
+summarize credit (c ∷ cs) = rw (summarize (advance credit c.0 c.1) cs,
+    split credit c.0 (collect cs).0 c.1 (collect cs).1) refl
+
+pub trace_policy : (limit status : ℕ) (cs : List Chunk) →
+    (permits (run (limit + 1) cs) status ≡ true) ↔
+    (((collect cs).0 ≤ limit) × ((collect cs).1 ≡ false) × listed status)
+trace_policy limit status cs = rw (summarize (limit + 1) cs) (λ h. grind, λ h. grind)
+
+-- The parser removes comments and protocol trailers. A true data frame is
+-- terminal. Only a validated end of the HTTP body can release it.
+pub data Delivery : Type 0 where
+  forward : Delivery
+  hold : Delivery
+  reject : Delivery
+
+abbrev pub delivery : Bool → Bool → Delivery
+delivery true terminal = reject
+delivery false true = hold
+delivery false false = forward
+
+abbrev pub accepts : Bool → List Bool → Bool
+accepts pending [] = pending
+accepts pending (terminal ∷ more) = elim (delivery pending terminal) [
+    forward ↦ accepts false more
+  | hold ↦ accepts true more
+  | reject ↦ false
+  ]
+
+-- An independent description of the complete language: false* followed by
+-- exactly one true. A missing, non-final, or repeated terminal is invalid.
+abbrev pub one_last : List Bool → Bool
+one_last [] = false
+one_last (false ∷ more) = one_last more
+one_last (true ∷ []) = true
+one_last (true ∷ (x ∷ more)) = false
+
+pub terminal_order : (frames : List Bool) → accepts false frames ≡ one_last frames
+terminal_order [] = refl
+terminal_order (false ∷ more) = terminal_order more
+terminal_order (true ∷ []) = refl
+terminal_order (true ∷ (x ∷ more)) = refl
+
+pub publication : (valid_end : Bool) (frames : List Bool) →
+    ((valid_end && accepts false frames) ≡ true) ↔
+    ((valid_end ≡ true) × (one_last frames ≡ true))
+publication valid_end frames = rw (terminal_order frames) (λ h. grind, λ h. grind)
+
+-- Subtraction in the implementation is guarded; the specification here also
+-- checks the original capacity, including when incoming is zero.
+abbrev pub fits : ℕ → ℕ → ℕ → Bool
+fits used incoming limit = leb used limit && leb incoming (limit - used)
+
+pub capacity : (used incoming limit : ℕ) →
+    (fits used incoming limit ≡ true) ↔ (used + incoming ≤ limit)
+capacity used incoming limit = (λ h. grind, λ h. grind)
+
+pub eviction : (used incoming limit freed : ℕ) →
+    fits used incoming limit ≡ true → fits (used - freed) incoming limit ≡ true
+eviction used incoming limit freed h = grind
+
+pub oversize : (used incoming limit : ℕ) → limit < incoming → fits used incoming limit ≡ false
+oversize used incoming limit h = grind
+
+-- Only candidates of verified accounts with an explicit rank reach this rule.
+abbrev pub preferred : ℕ → Bool → ℕ → Bool → Bool
+preferred rank mai best_rank best_mai = ltb rank best_rank ||
+    (eqb rank best_rank && mai && not best_mai)
+
+-- A mathematical key; production code never doubles a machine-sized rank.
+abbrev pub key : ℕ → Bool → ℕ
+key rank mai = rank + rank + cond mai 0 1
+
+pub strict_priority : (a b : ℕ) (x y : Bool) →
+    (preferred a x b y ≡ true) ↔ (key a x < key b y)
+strict_priority a b x y = (λ h. grind, λ h. grind)
+
+pub transitive : (a b c : ℕ) (x y z : Bool) →
+    preferred a x b y ≡ true → preferred b y c z ≡ true → preferred a x c z ≡ true
+transitive a b c x y z ab bc = (strict_priority a c x z).1
+    (omega ((strict_priority a b x y).0 ab, (strict_priority b c y z).0 bc))

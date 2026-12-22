@@ -16,6 +16,47 @@ Credential Manager or macOS Keychain. The adapter uses its own saved account.
 To switch accounts, stop first, run `logout`, then `login`. Start a new coding
 conversation after changing account, provider or model.
 
+## Connect Freehand
+
+After sign-in, start a dedicated foreground adapter:
+
+```sh
+github-adapter freehand
+```
+
+1. Keep this terminal open. The adapter binds an available loopback port, checks
+   its own `/health` and `/v1/models`, then writes one JSON object to stdout.
+   Diagnostics go to stderr. **Read the line, not the entire process output**:
+   the process stays alive to serve requests.
+2. For a trial with Freehand 0.1.6, use that object as `config.json` in a new,
+   private `FREEHAND_HOME` and start a new Freehand session with that home. Keep
+   `provider: openai-responses`, the printed `/v1` base URL, `auth: none` and the
+   `model_options` together. The adapter holds the GitHub credential. Don't put
+   a token in Freehand or overwrite an existing settings file.
+3. To stop, close the trial session and press Ctrl+C in the adapter terminal.
+   Return to your usual Freehand home. No adapter `restore` command is needed.
+   On restart, read the new settings: the port and account catalog can change.
+
+The default model is `gpt-6.3-astra`. The adapter picks the highest shared
+reasoning effort per model (`max` if offered). To pin the account and choose
+another model, substitute your login and an exact advertised ID:
+
+```sh
+github-adapter freehand --github-account LOGIN --preferred-model MODEL
+```
+
+Repeat `--preferred-model` to allow alternatives in order. If none are available,
+startup stops before printing settings. This command never selects MAI, changes
+client files, starts a desktop app or reuses a listener. Use `github` instead for
+clients that rely on server-side history. See [Freehand compatibility](compatibility.md#freehand).
+
+**Launcher or WSL bridge:** launch `freehand` instead of `github` as the adapter
+subcommand. If the bridge requires a fixed upstream port, pass it with `--port`.
+Keep `/v1/models` and `/v1/responses` unchanged. When the client and adapter are
+on different loopbacks, replace only `api_base` with the bridge's client-facing
+loopback URL ending in `/v1`. Stop the child when the last client closes. Do not
+start a second process on a port already managed by your launcher.
+
 ## Connect Codex
 
 Open GitHub Adapter from its Windows shortcut or Mac app bundle. It discovers

@@ -1,34 +1,38 @@
-//! Opt-in, single-use encrypted-state recovery. Never replay visible output.
+//! Opt-in, single-use encrypted-state recovery. Even hidden upstream output blocks replay.
 use super::*;
 use std::collections::VecDeque;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::policy::{Gate, ReplayPolicy};
 
 const PRELUDE_BYTES: usize = 256 * 1024;
+// One is still eligible at exactly the limit. Zero is permanently closed.
+const OPEN: usize = PRELUDE_BYTES + 1;
 
-#[derive(Clone)]
 pub(super) struct Trace {
     id: u64,
-    visible: Arc<AtomicBool>,
-    bytes: Arc<AtomicUsize>,
-    request_id: Arc<StdMutex<Option<String>>>,
+    credit: usize,
+    request_id: Option<String>,
+    retrying: Option<Arc<Recovery>>,
 }
 
 impl Trace {
-    fn new(id: u64) -> Self {
+    fn new(id: u64, candidate: bool) -> Self {
         Self {
             id,
-            visible: Arc::new(AtomicBool::new(false)),
-            bytes: Arc::new(AtomicUsize::new(0)),
-            request_id: Arc::new(StdMutex::new(None)),
+            credit: if candidate { OPEN } else { 0 },
+            request_id: None,
+            retrying: None,
         }
     }
+
     pub(super) fn set_request_id(
-        &self,
+        &mut self,
         headers: &reqwest::header::HeaderMap,
         redaction: &Redaction,
     ) {
-        let value = ["x-request-id", "x-github-request-id", "request-id"]
+        self.request_id = ["x-request-id", "x-github-request-id", "request-id"]
             .into_iter()
             .find_map(|key| {
                 headers
@@ -36,17 +40,34 @@ impl Trace {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| identifier(v, redaction))
             });
-        if let Ok(mut id) = self.request_id.lock() {
-            *id = value;
-        }
     }
-    pub(super) fn observe_json(&self, value: &Value) {
+
+    fn advance(&mut self, bytes: usize, output: bool) {
+        self.credit = Gate::advance(self.credit, bytes, output);
+    }
+
+    pub(super) fn observe_json(&mut self, value: &Value) {
         if has_output(value) {
-            self.visible.store(true, Ordering::Relaxed);
+            self.advance(0, true);
         }
     }
-    fn eligible(&self) -> bool {
-        !self.visible.load(Ordering::Relaxed) && self.bytes.load(Ordering::Relaxed) <= PRELUDE_BYTES
+
+    fn permits(&self, status: u16) -> bool {
+        Gate::permits(self.credit, status)
+    }
+
+    pub(super) fn finish(&mut self, success: bool) {
+        if let Some(recovery) = self.retrying.take() {
+            recovery.outcome(self.id, if success { "succeeded" } else { "failed" });
+        }
+    }
+}
+
+// A stream may be dropped before its first poll or between any two frames.
+// Only an actual retry holds a reference to the backend's diagnostic log.
+impl Drop for Trace {
+    fn drop(&mut self) {
+        self.finish(false);
     }
 }
 
@@ -76,10 +97,6 @@ fn encrypted_error(message: &str) -> bool {
             && s.contains("could not be decrypted or decoded"))
 }
 
-fn retryable(error: &AdapterError) -> bool {
-    matches!(error.status, 400 | 422 | 500 | 502) && encrypted_error(&error.message)
-}
-
 fn has_output(value: &Value) -> bool {
     let observed = |value: &Value| match value.get("output") {
         None | Some(Value::Null) => false,
@@ -104,24 +121,28 @@ impl Recovery {
     pub(super) fn enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
     }
-    pub(super) fn trace(&self) -> Trace {
-        Trace::new(self.sequence.fetch_add(1, Ordering::Relaxed))
+
+    pub(super) fn trace(&self, candidate: bool) -> Trace {
+        Trace::new(self.sequence.fetch_add(1, Ordering::Relaxed), candidate)
     }
+
     pub(super) fn snapshot(&self) -> Value {
         self.failures
             .lock()
             .map(|entries| Value::Array(entries.iter().map(|(_, value)| value.clone()).collect()))
             .unwrap_or_else(|_| json!([]))
     }
+
     pub(super) fn observe_failure(
         &self,
-        prepared: &Prepared,
+        trace: &mut Trace,
+        model: &str,
         event: &str,
         value: &Value,
         redaction: &Redaction,
     ) {
         // All failure transports must mark observed output before error conversion.
-        prepared.trace.observe_json(value);
+        trace.observe_json(value);
         let resource = value.get("response").unwrap_or(value);
         let error = resource.get("error").unwrap_or(resource);
         // Never retain upstream prose: it can contain prompts, credentials or ciphertext.
@@ -140,15 +161,14 @@ impl Recovery {
             })
             .unwrap_or("upstream_error");
         let value = json!({
-            "event": event, "model": prepared.route.model, "error_code": code,
+            "event": event, "model": model, "error_code": code,
             "reason": if encrypted_error(error["message"].as_str().unwrap_or("")) { "encrypted_state_rejected" } else { "upstream_response_failed" },
             "response_id": resource["id"].as_str().and_then(|v| identifier(v, redaction)),
-            "request_id": prepared.trace.request_id.lock().ok().and_then(|id| id.clone()),
+            "request_id": trace.request_id,
             "recovery": if self.enabled() { "not_attempted" } else { "disabled" },
         });
         if let Ok(mut entries) = self.failures.lock() {
-            if let Some((_, previous)) = entries.iter_mut().find(|(id, _)| *id == prepared.trace.id)
-            {
+            if let Some((_, previous)) = entries.iter_mut().find(|(id, _)| *id == trace.id) {
                 let outcome = previous["recovery"].clone();
                 *previous = value;
                 previous["recovery"] = outcome;
@@ -156,34 +176,37 @@ impl Recovery {
                 if entries.len() == 10 {
                     entries.pop_front();
                 }
-                entries.push_back((prepared.trace.id, value));
+                entries.push_back((trace.id, value));
             }
         }
     }
-    pub(super) fn observe(&self, prepared: &Prepared, events: &[SseEvent], bytes: usize) {
-        if !prepared.trace.visible.load(Ordering::Relaxed) {
-            prepared.trace.bytes.fetch_add(bytes, Ordering::Relaxed);
-        }
+
+    pub(super) fn observe(&self, prepared: &mut Prepared, events: &[SseEvent], bytes: usize) {
+        // Classify raw events, before the Freehand view can hide item snapshots.
+        // Still record failure diagnostics when recovery is disabled or already closed.
+        let watching = prepared.trace.credit != 0;
+        let mut output = false;
         for event in events {
-            if let Some(value) = &event.data {
-                // Inspect raw output before native validation can turn a failure
-                // into an error and discard its response-resource envelope.
-                prepared.trace.observe_json(value);
-            }
             if matches!(event.kind.as_str(), "response.failed" | "error") {
                 if let Some(value) = &event.data {
                     self.observe_failure(
-                        prepared,
+                        &mut prepared.trace,
+                        &prepared.route.model,
                         &event.kind,
                         value,
                         &prepared.binding.redaction(),
                     );
                 }
-            } else if !lifecycle(event) && !event.done {
-                prepared.trace.visible.store(true, Ordering::Relaxed);
+            } else if watching && !output && !event.done && !lifecycle(event) {
+                output = true;
             }
         }
+        if watching {
+            prepared.trace.advance(bytes, output);
+            prepared.release_stateless_input();
+        }
     }
+
     fn outcome(&self, id: u64, outcome: &str) {
         if let Ok(mut entries) = self.failures.lock()
             && let Some((_, value)) = entries.iter_mut().find(|(key, _)| *key == id)
@@ -191,54 +214,89 @@ impl Recovery {
             value["recovery"] = json!(outcome);
         }
     }
-    fn candidate(&self, prepared: &Prepared) -> Option<Vec<Value>> {
-        if !self.enabled() || !prepared.binding.github() || !prepared.native {
-            return None;
+
+    /// Inspect without materializing an alternate transcript. Never discard the only
+    /// context, a compaction, or an opaque item we do not understand.
+    pub(super) fn candidate(&self, request: &Value, github_native: bool) -> bool {
+        if !self.enabled() || !github_native {
+            return false;
         }
-        let input = prepared.request["input"].as_array()?;
-        // A compaction item can be the sole surviving context. Never discard it,
-        // or any unrecognized opaque state, just to obtain a successful retry.
-        if input.iter().any(|item| {
-            item["type"] == "compaction"
-                || (item.get("encrypted_content").is_some()
-                    && !matches!(
-                        item["type"].as_str(),
-                        Some("reasoning" | "function_call_output")
-                    ))
-        }) {
-            return None;
-        }
+        let Some(input) = request["input"].as_array() else {
+            return false;
+        };
         let mut changed = false;
-        let mut sanitized = Vec::with_capacity(input.len());
+        let mut retained = false;
         for item in input {
-            if item["type"] == "reasoning" && item.get("encrypted_content").is_some() {
-                changed = true;
-                continue;
+            if item["type"] == "compaction" {
+                return false;
             }
-            let mut item = item.clone();
-            if item["type"] == "function_call_output" && item.get("encrypted_content").is_some() {
-                if !(item["output"].is_string() || item["output"].is_array()) {
-                    return None;
+            if item.get("encrypted_content").is_some() {
+                changed = true;
+                match item["type"].as_str() {
+                    Some("reasoning") => continue,
+                    Some("function_call_output")
+                        if item["output"].is_string() || item["output"].is_array() => {}
+                    _ => return false,
                 }
-                item.as_object_mut()?.remove("encrypted_content");
-                changed = true;
             }
-            sanitized.push(item);
+            retained = true;
         }
-        if !changed || sanitized.is_empty() {
-            return None;
-        }
-        Some(sanitized)
+        changed && retained
     }
 }
 
 impl Prepared {
-    fn recovered(&self, input: Vec<Value>) -> Result<Self> {
-        let mut next = self.clone();
-        next.request["input"] = Value::Array(input);
-        next.outgoing = Outgoing::encode(&next.request, next.binding.github())?;
-        next.trace = Trace::new(self.trace.id);
-        Ok(next)
+    fn release_stateless_input(&mut self) {
+        if self.native && !self.reply.store && self.trace.credit == 0 {
+            self.request = None;
+        }
+    }
+
+    /// Every observed non-lifecycle frame closes the raw window first. Bound
+    /// the re-encoded prelude independently: normalized events can be larger.
+    pub(super) fn holding_prelude(&mut self, encoded: usize) -> bool {
+        if self.trace.credit != 0 && encoded > PRELUDE_BYTES {
+            self.trace.credit = 0;
+            self.release_stateless_input();
+        }
+        self.trace.credit != 0
+    }
+}
+
+impl Recovery {
+    /// The request has one owner throughout. Rewrite it only after a recoverable
+    /// failure and close the window before issuing another HTTP request.
+    pub(super) fn retry(
+        self: &Arc<Self>,
+        prepared: &mut Prepared,
+        error: &AdapterError,
+    ) -> Result<bool> {
+        if !prepared.trace.permits(error.status) || !encrypted_error(&error.message) {
+            return Ok(false);
+        }
+        let input = prepared
+            .request
+            .as_mut()
+            .and_then(|request| request["input"].as_array_mut())
+            .ok_or_else(|| AdapterError::upstream("Missing replay input."))?;
+        input.retain_mut(|item| {
+            if item["type"] == "reasoning" && item.get("encrypted_content").is_some() {
+                return false;
+            }
+            if item["type"] == "function_call_output"
+                && let Some(fields) = item.as_object_mut()
+            {
+                fields.remove("encrypted_content");
+            }
+            true
+        });
+        prepared.outgoing = Outgoing::encode(prepared.request()?, true)?;
+        prepared.trace.credit = 0;
+        prepared.trace.request_id = None;
+        prepared.trace.retrying = Some(self.clone());
+        prepared.release_stateless_input();
+        self.outcome(prepared.trace.id, "retrying");
+        Ok(true)
     }
 }
 
@@ -249,32 +307,15 @@ impl Backend {
 
     pub async fn complete_responses(&self, payload: Value, ctx: RequestContext) -> Result<Value> {
         let _guard = ctx.cancel_on_drop();
-        let prepared = self
-            .prepare(&payload, RequestKind::Responses { stream: false }, &ctx)
+        let mut prepared = self
+            .prepare(payload, RequestKind::Responses { stream: false }, &ctx)
             .await?;
-        let Some(next) = self.recovery.candidate(&prepared) else {
-            return self.complete_prepared(payload, prepared, ctx.child()).await;
-        };
-        let id = prepared.trace.id;
-        let result = self
-            .complete_prepared(payload.clone(), prepared.clone(), ctx.child())
-            .await;
+        let mut result = self.complete_prepared(&mut prepared, &ctx).await;
         if let Err(error) = &result
-            && prepared.trace.eligible()
-            && retryable(error)
+            && self.recovery.retry(&mut prepared, error)?
         {
-            let next = prepared.recovered(next)?;
-            self.recovery.outcome(id, "retrying");
-            let result = self.complete_prepared(payload, next, ctx.child()).await;
-            self.recovery.outcome(
-                id,
-                if result.is_ok() {
-                    "succeeded"
-                } else {
-                    "failed"
-                },
-            );
-            return result;
+            result = self.complete_prepared(&mut prepared, &ctx).await;
+            prepared.trace.finish(result.is_ok());
         }
         result
     }
@@ -286,100 +327,44 @@ impl Backend {
     ) -> Result<EventStream> {
         Ok(stream::events(self.response_frames(payload, ctx).await?))
     }
-
-    pub(crate) async fn response_frames(
-        self: Arc<Self>,
-        payload: Value,
-        ctx: RequestContext,
-    ) -> Result<FrameStream> {
-        let guard = ctx.cancel_on_drop();
-        let prepared = self
-            .prepare(&payload, RequestKind::Responses { stream: true }, &ctx)
-            .await?;
-        let Some(next) = self.recovery.candidate(&prepared) else {
-            // Transfer the caller's cancellation lifetime into the returned stream.
-            let stream = self.stream_prepared(payload, prepared, ctx.child()).await?;
-            return Ok(Box::pin(async_stream::try_stream! {
-                let _guard = guard;
-                let mut stream = stream;
-                while let Some(event) = stream.next().await { yield event?; }
-            }));
-        };
-        let id = prepared.trace.id;
-        let first = self
-            .clone()
-            .stream_prepared(payload.clone(), prepared.clone(), ctx.child())
-            .await;
-        let mut retried = false;
-        let mut next = Some(next);
-        let stream = match first {
-            Ok(stream) => stream,
-            Err(error) if prepared.trace.eligible() && retryable(&error) => {
-                let next = prepared.recovered(next.take().unwrap())?;
-                retried = true;
-                self.recovery.outcome(id, "retrying");
-                match self
-                    .clone()
-                    .stream_prepared(payload.clone(), next, ctx.child())
-                    .await
-                {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        self.recovery.outcome(id, "failed");
-                        return Err(error);
-                    }
-                }
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(Box::pin(async_stream::try_stream! {
-            let _guard = guard;
-            let mut stream = stream;
-            let mut held = Vec::new();
-            let mut held_bytes = 0usize;
-            let mut emitted = false;
-            loop {
-                match stream.next().await {
-                    Some(Ok(frame)) => {
-                        if !retried && !emitted && lifecycle(&frame.event) {
-                            let length = frame.bytes.len();
-                            if held_bytes.saturating_add(length) <= PRELUDE_BYTES {
-                                held_bytes += length; held.push(frame); continue;
-                            }
-                        }
-                        emitted = true;
-                        for event in held.drain(..) { yield event; }
-                        if retried && is_terminal(&frame.event) { self.recovery.outcome(id, "succeeded"); }
-                        yield frame;
-                    }
-                    Some(Err(error)) if !retried && !emitted && prepared.trace.eligible() && retryable(&error) => {
-                        let next = prepared.recovered(next.take().unwrap())?;
-                        held.clear();
-                        retried = true;
-                        self.recovery.outcome(id, "retrying");
-                        // The failed attempt owns a child cancellation token. Dropping
-                        // it must not cancel the parent's remaining recovery budget.
-                        drop(stream);
-                        stream = match self.clone().stream_prepared(payload.clone(), next, ctx.child()).await {
-                            Ok(stream) => stream,
-                            Err(error) => { self.recovery.outcome(id, "failed"); Err(error)?; unreachable!() }
-                        };
-                    }
-                    Some(Err(error)) => {
-                        if retried { self.recovery.outcome(id, "failed"); }
-                        for event in held.drain(..) { yield event; }
-                        Err(error)?;
-                    }
-                    None => { for event in held { yield event; } break; }
-                }
-            }
-        }))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_four_recoverable_statuses_can_pass_an_open_window() {
+        let open = Trace::new(1, true);
+        let closed = Trace::new(2, false);
+        for status in 0..=u16::MAX {
+            assert_eq!(
+                open.permits(status),
+                matches!(status, 400 | 422 | 500 | 502)
+            );
+            assert!(!closed.permits(status));
+        }
+    }
+
+    #[test]
+    fn every_split_at_the_limit_preserves_one_credit_and_never_reopens() {
+        for first in 0..=PRELUDE_BYTES {
+            let remaining = Gate::advance(OPEN, first, false);
+            let second = PRELUDE_BYTES - first;
+            assert_eq!(Gate::advance(remaining, second, false), 1);
+            assert_eq!(Gate::advance(remaining, second + 1, false), 0);
+            let closed = Gate::advance(remaining, 0, true);
+            assert_eq!(Gate::advance(closed, second, false), 0);
+        }
+        let mut trace = Trace::new(1, true);
+        trace.advance(PRELUDE_BYTES, false);
+        assert!(trace.permits(400));
+        trace.advance(1, false);
+        assert!(!trace.permits(400));
+        trace.advance(usize::MAX, false);
+        assert!(!trace.permits(400));
+        assert_eq!(Gate::advance(OPEN, usize::MAX, false), 0);
+    }
 
     #[test]
     fn only_empty_lifecycle_resources_can_be_held_as_recoverable_prelude() {
@@ -395,9 +380,9 @@ mod tests {
             ] {
                 let event = SseEvent::json(kind, json!({"type":kind,"response":{"output":output}}));
                 assert!(!lifecycle(&event));
-                let trace = Trace::new(1);
+                let mut trace = Trace::new(1, true);
                 trace.observe_json(&event.data.as_ref().unwrap()["response"]);
-                assert!(!trace.eligible());
+                assert!(!trace.permits(502));
             }
         }
     }

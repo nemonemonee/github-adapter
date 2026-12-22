@@ -263,7 +263,7 @@ pub(super) async fn prepare_frontend<S: Services>(
         } else if options.launch.is_some() {
             expected_model = settings.model.clone();
             if let Some(id) = &expected_model {
-                let model = selected.ready.models.iter().find(|model| model["slug"].as_str() == Some(id))
+                let model = selected.ready.models().iter().find(|model| model["slug"].as_str() == Some(id))
                     .ok_or_else(|| AdapterError::invalid("The configured Codex model is not advertised by this backend. Use auto or select an advertised model."))?;
                 if compatible_reasoning_effort(model, settings.reasoning_effort.as_deref())?
                     .as_deref()

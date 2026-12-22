@@ -5,7 +5,7 @@ Start with [Installation](install.md), then [Everyday use](usage.md).
 | Guide | Use it for |
 |---|---|
 | [Installation](install.md) | Download, verify, install, update and remove |
-| [Everyday use](usage.md) | Sign in, start, switch provider, use Claude, stop |
+| [Everyday use](usage.md) | Connect Freehand, Codex or Claude Code; choose a provider and stop |
 | [Configuration](configuration.md) | Paths, overrides, ownership and recovery |
 | [Troubleshooting](troubleshooting.md) | Diagnose startup, account, model and settings problems |
 | [Optional images](images.md) | Configure and remove an image provider |

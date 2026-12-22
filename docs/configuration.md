@@ -58,9 +58,10 @@ The legacy `MAI_ADAPTER_GITHUB_TOKEN` and `MAI_ADAPTER_GITHUB_CLIENT_ID` aliases
 accepted. Conflicting primary/legacy overrides fail instead of choosing an account.
 
 Encrypted-state recovery stays off by default. When enabled, it permits one
-narrowly eligible retry before visible output, with the same account/model/route
-and original deadline. Authentication failures, rate limits and ambiguous output
-are not replayed.
+narrowly eligible retry with the same account, model, route and original deadline.
+Any upstream output, even a tool snapshot not shown to Freehand, closes the
+[retry window](development.md#replay-policy-rust-and-rattle). Authentication
+failures, rate limits and ambiguous output are not replayed.
 
 ## Local access
 

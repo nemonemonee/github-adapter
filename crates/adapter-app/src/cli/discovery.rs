@@ -11,14 +11,21 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::credentials::{personal_credential, redact_error};
-use super::options::{MANUAL_TIMEOUT, Options, ProviderMode};
+use super::options::{Command, MANUAL_TIMEOUT, Options, ProviderMode};
 use super::services::{Output, Services, cancelled, safe_text};
 
 pub(super) struct Ready<B> {
     pub(super) backend: B,
     pub(super) catalog: Value,
-    pub(super) models: Vec<Value>,
     pub(super) available: AvailableProvider,
+}
+
+impl<B> Ready<B> {
+    pub(super) fn models(&self) -> &[Value] {
+        self.catalog["models"]
+            .as_array()
+            .expect("validated during discovery")
+    }
 }
 
 pub(super) struct Selected<B> {
@@ -123,7 +130,7 @@ pub(super) fn same_upstream(left: &str, right: &str) -> bool {
     }
 }
 
-pub(super) fn catalog_models(catalog: &Value, scope: &AccountScope) -> Result<Vec<Value>> {
+pub(super) fn catalog_models<'a>(catalog: &'a Value, scope: &AccountScope) -> Result<&'a [Value]> {
     if catalog.get("provider").and_then(Value::as_str) != Some(provider_name(scope.provider))
         || (scope.provider == Provider::Github
             && !catalog
@@ -140,7 +147,7 @@ pub(super) fn catalog_models(catalog: &Value, scope: &AccountScope) -> Result<Ve
         .and_then(Value::as_array)
         .filter(|models| !models.is_empty())
         .ok_or_else(|| {
-            AdapterError::upstream("The provider did not return a usable Codex model catalog.")
+            AdapterError::upstream("The provider did not return a usable model catalog.")
         })?;
     let mut seen = HashSet::new();
     for model in models {
@@ -155,7 +162,7 @@ pub(super) fn catalog_models(catalog: &Value, scope: &AccountScope) -> Result<Ve
             ));
         }
     }
-    Ok(models.clone())
+    Ok(models)
 }
 
 async fn discover<S: Services>(
@@ -183,7 +190,11 @@ async fn discover<S: Services>(
                     let secret = credential.token().to_owned();
                     let expected = credential.login.clone();
                     (
-                        BackendConfig::Github { credential },
+                        if options.command == Command::Freehand {
+                            BackendConfig::Freehand { credential }
+                        } else {
+                            BackendConfig::Github { credential }
+                        },
                         Some(secret),
                         Some(expected),
                     )
@@ -213,7 +224,6 @@ async fn discover<S: Services>(
                 Ok(Ready {
                     backend,
                     catalog,
-                    models,
                     available: AvailableProvider { scope, models: ids },
                 })
             }
@@ -288,7 +298,7 @@ pub(super) async fn select_backend<S: Services>(
         })?;
     let ready = ready.swap_remove(position);
     let model = ready
-        .models
+        .models()
         .iter()
         .find(|model| model["slug"].as_str() == Some(&selected.model))
         .cloned()

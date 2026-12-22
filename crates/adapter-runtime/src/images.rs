@@ -144,7 +144,7 @@ async fn generate_with_client(
         .header("accept", "application/json")
         .header("accept-encoding", "identity")
         .header("content-type", "application/json")
-        .body(transport::encode(&payload, 128 * 1024)?)
+        .body(adapter_protocol::json::encode(&payload, 128 * 1024)?)
         .timeout(transport::timeout(&ctx, Some(Duration::from_secs(180)))?);
     let response = transport::send(request, &ctx, "Image generation").await?;
     if !response.status().is_success() {

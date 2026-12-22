@@ -1,14 +1,13 @@
 //! Pure request validation and provider controls, without I/O or history access.
 
 use super::models::Model;
-use crate::history::input_items;
+use crate::history::validate_input;
 use crate::selection::Provider;
 use crate::transport;
 use adapter_protocol::{AdapterError, Result, Value};
 use bytes::Bytes;
 use serde_json::json;
 
-#[derive(Clone)]
 pub(super) struct Outgoing {
     pub body: Bytes,
     pub initiator: &'static str,
@@ -18,7 +17,7 @@ pub(super) struct Outgoing {
 impl Outgoing {
     pub(super) fn encode(payload: &Value, github: bool) -> Result<Self> {
         Ok(Self {
-            body: transport::encode(payload, transport::INFERENCE_BYTES)?.into(),
+            body: adapter_protocol::json::encode(payload, transport::INFERENCE_BYTES)?.into(),
             initiator: initiator(payload),
             vision: github && contains_image(payload),
         })
@@ -35,6 +34,14 @@ pub(super) enum RequestKind {
 impl RequestKind {
     pub(super) fn is_chat(self) -> bool {
         matches!(self, Self::Chat { .. })
+    }
+
+    pub(super) fn token_fields(self) -> &'static [&'static str] {
+        if self.is_chat() {
+            &["max_tokens", "max_completion_tokens"]
+        } else {
+            &["max_output_tokens"]
+        }
     }
 
     pub(super) fn stream(self) -> bool {
@@ -79,15 +86,10 @@ pub(super) fn validate_shape(
             ));
         }
     } else if let Some(input) = object.get("input") {
-        input_items(Some(input))?;
+        validate_input(input)?;
     }
     let github = provider == Provider::Github;
-    let token_fields: &[&str] = if kind.is_chat() {
-        &["max_tokens", "max_completion_tokens"]
-    } else {
-        &["max_output_tokens"]
-    };
-    for key in token_fields {
+    for key in kind.token_fields() {
         if let Some(value) = object.get(*key).filter(|value| !value.is_null()) {
             transport::positive(value, key)?;
         }
@@ -176,49 +178,37 @@ pub(super) fn cap_tokens(request: &mut Value, key: &str, limit: Option<u64>) -> 
     Ok(())
 }
 
-pub(super) fn validate_github_controls(
-    request: &Value,
-    model: &Model,
-    kind: RequestKind,
-) -> Result<()> {
+/// Shape validation and hosted-tool filtering have already run, before encoding.
+pub(super) fn github_controls(request: &mut Value, model: &Model, kind: RequestKind) -> Result<()> {
+    let fields = request
+        .as_object_mut()
+        .ok_or_else(|| AdapterError::invalid("The request must be an object."))?;
+    fields.remove("store");
+    fields.remove("service_tier");
     if kind.is_chat() {
-        if let Some(effort) = request.get("reasoning_effort") {
-            model.validate_effort(effort)?;
-        }
-        return Ok(());
+        return model.validate_effort(&request["reasoning_effort"]);
     }
-    if let Some(reasoning) = request.get("reasoning").filter(|value| !value.is_null()) {
-        if !reasoning.is_object() {
-            return Err(AdapterError::invalid("reasoning must be an object."));
-        }
-        if let Some(effort) = reasoning.get("effort") {
-            model.validate_effort(effort)?;
-        }
-    }
-    if let Some(tools) = request.get("tools") {
-        let tools = tools
-            .as_array()
-            .ok_or_else(|| AdapterError::invalid("tools must be a list."))?;
-        if !tools.iter().all(Value::is_object) {
-            return Err(AdapterError::invalid("Each tool must be an object."));
-        }
-        if !tools.is_empty() && !model.supports_tools() {
-            return Err(AdapterError::invalid(
-                "This model does not advertise tool support.",
-            ));
-        }
-        if tools.iter().any(|tool| tool["type"] == "image_generation") {
-            return Err(AdapterError::invalid(
-                "GitHub Copilot does not provide the hosted image_generation tool.",
-            ));
+    fields.remove("background");
+    fields.remove("conversation");
+    // Codex's output hint is unsupported. Keep reasoning (including FreeHand's
+    // encrypted replay) and any other requested fields, in their original order.
+    if matches!(kind, RequestKind::Responses { .. })
+        && let Some(Value::Array(hints)) = fields.get_mut("include")
+        && !hints.is_empty()
+    {
+        hints.retain(|hint| hint != "output.encrypted_content");
+        if hints.is_empty() {
+            fields.remove("include");
         }
     }
-    if request
-        .get("parallel_tool_calls")
-        .is_some_and(|value| !value.is_null() && !value.is_boolean())
+    model.validate_effort(&request["reasoning"]["effort"])?;
+    if request["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty())
+        && !model.supports_tools()
     {
         return Err(AdapterError::invalid(
-            "parallel_tool_calls must be a boolean.",
+            "This model does not advertise tool support.",
         ));
     }
     Ok(())
@@ -251,12 +241,9 @@ pub(super) fn remove_unsupported_image_tools(request: &mut Value) -> Result<()> 
         let tools = tools
             .as_array_mut()
             .ok_or_else(|| AdapterError::invalid("tools must be an array."))?;
-        if !tools.iter().all(Value::is_object) {
-            return Err(AdapterError::invalid("Each tool must be an object."));
-        }
-        let removed = tools.iter().any(unsupported);
+        let original = tools.len();
         tools.retain(|tool| !unsupported(tool));
-        if removed && required && tools.is_empty() {
+        if original != 0 && required && tools.is_empty() {
             return Err(AdapterError::invalid(
                 "The request requires a hosted image tool that this provider cannot execute.",
             ));

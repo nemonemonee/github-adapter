@@ -1,0 +1,53 @@
+//! A core-only executable. Each failure has a different exit status.
+use replay::{Delivery, Gate, ReplayPolicy};
+
+fn main() -> u8 {
+    let start = 262145usize;
+    let first = Gate::advance(start, 1024, false);
+    let edge = Gate::advance(first, 261120, false);
+    if edge != 1 || Gate::advance(start, 262144, false) != edge {
+        return 1;
+    }
+    if Gate::advance(edge, 1, false) != 0 || Gate::advance(start, usize::MAX, false) != 0 {
+        return 2;
+    }
+    let closed = Gate::advance(first, 0, true);
+    if closed != 0 || Gate::advance(closed, 0, false) != 0 || Gate::permits(closed, 502) {
+        return 3;
+    }
+    if !Gate::permits(edge, 400) || !Gate::permits(edge, 422) || !Gate::permits(edge, 500) || !Gate::permits(edge, 502) {
+        return 4;
+    }
+    if Gate::permits(edge, 401) || Gate::permits(edge, 429) || Gate::permits(edge, 503) {
+        return 5;
+    }
+    match Gate::delivery(false, false) {
+        Delivery::Forward => {}
+        _ => return 6,
+    }
+    match Gate::delivery(false, true) {
+        Delivery::Hold => {}
+        _ => return 7,
+    }
+    match Gate::delivery(true, false) {
+        Delivery::Reject => {}
+        _ => return 8,
+    }
+    match Gate::delivery(true, true) {
+        Delivery::Reject => {}
+        _ => return 9,
+    }
+    if !Gate::fits(7, 3, 10) || Gate::fits(7, 4, 10) || Gate::fits(11, 0, 10) {
+        return 10;
+    }
+    if Gate::fits(usize::MAX, 1, usize::MAX) || !Gate::fits(0, usize::MAX, usize::MAX) {
+        return 11;
+    }
+    if !Gate::preferred(0, false, 1, true) || Gate::preferred(1, true, 0, false) {
+        return 12;
+    }
+    if !Gate::preferred(1, true, 1, false) || Gate::preferred(1, false, 1, true) {
+        return 13;
+    }
+    0
+}

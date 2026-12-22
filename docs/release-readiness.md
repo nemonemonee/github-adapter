@@ -8,6 +8,9 @@ the approved Black Cat Cut-out icon, licensing, product documentation and a four
 
 ## Evidence
 
+These results describe the original preview, not later source changes. In
+particular, they do not qualify the Freehand profile or its client handoff.
+
 | Check | Candidate result |
 |---|---|
 | Native Windows ARM64 and x64 workspace tests | 364 passed, 0 failed, 8 ignored on each architecture |
@@ -37,6 +40,10 @@ provide preview packages after successful runs.
   crash recovery, interrupted login recovery, sleep/resume and updates.
 - Personal login/logout, model discovery, a real Codex tool round trip/compaction,
   and supported Claude Code requests on the intended client versions.
+- Before making Freehand the default, check a cold start and a relaunch on the
+  receiving machine. Verify the expected personal login, model and effort, one
+  streamed tool call and follow-up, a model switch and return, and clean shutdown
+  without manual repair. Check Codex continuation separately in standard mode.
 - Review of the license, artwork, dependency notices, docs and clean source snapshot.
 - A decision on signed distribution versus explicitly labelled unsigned preview packages.
 - Review of personal testing results before the final release.

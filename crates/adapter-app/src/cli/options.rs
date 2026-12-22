@@ -22,6 +22,7 @@ pub enum Command {
     Serve,
     Mai,
     Github,
+    Freehand,
     Models,
     Login,
     Logout,
@@ -77,7 +78,7 @@ impl Launch {
     name = "github-adapter",
     version,
     about = "GitHub Adapter native command-line tools",
-    long_about = "Foreground loopback serving and account/client management. Explicit auto discovers existing providers, configures Codex, then launches Codex; serve/mai/github do not configure or launch without flags. Keep foreground modes running. For the native tray host, open the GitHub Adapter desktop shortcut; status, open, and stop control its authenticated current-user instance."
+    long_about = "Foreground loopback serving and account/client management. Use freehand for a personal GitHub Responses gateway and ready-to-copy Freehand settings (default gpt-6.3-astra; override with --preferred-model). Explicit auto discovers existing providers, configures Codex, then launches Codex; serve/mai/github do not configure or launch without flags. Keep foreground modes running. For the native tray host, open the GitHub Adapter desktop shortcut; status, open, and stop control its authenticated current-user instance."
 )]
 struct Arguments {
     #[arg(value_enum)]
@@ -88,8 +89,11 @@ struct Arguments {
     choose_provider: bool,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
-    #[arg(long, default_value_t = 5001)]
-    port: u16,
+    #[arg(
+        long,
+        help = "Loopback port (default 5001; freehand uses 0 for an available port)"
+    )]
+    port: Option<u16>,
     #[arg(long, default_value = DEFAULT_UPSTREAM)]
     upstream: String,
     #[arg(long)]
@@ -202,8 +206,10 @@ where
             "Client commands do not select a backend.",
         ));
     }
-    if matches!(command, Command::Auto | Command::Mai | Command::Github)
-        && (raw.provider.is_some() || raw.choose_provider)
+    if matches!(
+        command,
+        Command::Auto | Command::Mai | Command::Github | Command::Freehand
+    ) && (raw.provider.is_some() || raw.choose_provider)
     {
         return Err(AdapterError::invalid(
             "Use one provider selector, not an alias and a selector flag.",
@@ -225,7 +231,7 @@ where
     let provider = match command {
         Command::Auto => ProviderMode::Auto,
         Command::Mai => ProviderMode::Mai,
-        Command::Github => ProviderMode::Github,
+        Command::Github | Command::Freehand => ProviderMode::Github,
         _ => raw.provider.unwrap_or(ProviderMode::Mai),
     };
     let command = if matches!(command, Command::Auto | Command::Mai | Command::Github) {
@@ -236,11 +242,22 @@ where
     if provider == ProviderMode::Github && raw.upstream != DEFAULT_UPSTREAM {
         return Err(AdapterError::invalid("--upstream applies only to MAI."));
     }
+    if command == Command::Freehand && raw.models_cache.is_some() {
+        return Err(AdapterError::invalid(
+            "Freehand uses the live GitHub catalog, not --models-cache.",
+        ));
+    }
+    if provider != ProviderMode::Auto && raw.probe_timeout.is_some() {
+        return Err(AdapterError::invalid(
+            "--probe-timeout requires automatic mode.",
+        ));
+    }
     if provider != ProviderMode::Auto
-        && (!raw.preferred_models.is_empty() || raw.probe_timeout.is_some())
+        && command != Command::Freehand
+        && !raw.preferred_models.is_empty()
     {
         return Err(AdapterError::invalid(
-            "--preferred-model and --probe-timeout require automatic mode.",
+            "--preferred-model requires automatic or Freehand mode.",
         ));
     }
     if provider == ProviderMode::Auto && !matches!(command, Command::Serve | Command::Models) {
@@ -315,7 +332,12 @@ where
             "The adapter listener must be loopback-only.",
         ));
     }
-    if raw.port == 0 && matches!(command, Command::Setup | Command::Doctor) {
+    let port = raw.port.unwrap_or(if command == Command::Freehand {
+        0
+    } else {
+        5001
+    });
+    if port == 0 && matches!(command, Command::Setup | Command::Doctor) {
         return Err(AdapterError::invalid(
             "setup and doctor need an existing, nonzero port.",
         ));
@@ -342,13 +364,15 @@ where
             "--github-account must name a nonempty login.",
         ));
     }
-    let preferred_models = if raw.preferred_models.is_empty() {
+    let preferred_models = if !raw.preferred_models.is_empty() {
+        raw.preferred_models
+    } else if command == Command::Freehand {
+        vec!["gpt-6.3-astra".into()]
+    } else {
         DEFAULT_MODEL_PRIORITY
             .iter()
             .map(|model| (*model).into())
             .collect()
-    } else {
-        raw.preferred_models
     };
     selection::validate_priority(&preferred_models)?;
     if preferred_models
@@ -363,7 +387,7 @@ where
         command,
         provider,
         choose_provider: raw.choose_provider,
-        address: SocketAddr::new(address, raw.port),
+        address: SocketAddr::new(address, port),
         upstream: raw.upstream,
         models_cache: raw.models_cache,
         github_account: raw.github_account,

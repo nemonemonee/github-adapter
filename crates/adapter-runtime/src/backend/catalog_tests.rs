@@ -9,6 +9,7 @@ fn context() -> RequestContext {
 
 async fn connect(fixture: &Fixture) -> Arc<Backend> {
     Backend::github(
+        Profile::Standard,
         Credential::new("user".into(), "fixture-oauth".into()).unwrap(),
         AuthClient::fixture(fixture.origin.clone()).unwrap(),
         &context(),
@@ -27,7 +28,8 @@ fn fast_model(id: &str) -> Value {
 fn future_fast_requires_the_exact_enabled_openai_responses_only_variant() {
     let base = model("gpt-future", true);
     let eligible = fast_model("gpt-future-fast");
-    let catalog = models::github(json!({"data": [base, eligible]}), "user").unwrap();
+    let catalog =
+        models::github(Profile::Standard, json!({"data": [base, eligible]}), "user").unwrap();
     assert_eq!(
         catalog.value["models"][0]["additional_speed_tiers"],
         json!(["fast"])
@@ -66,6 +68,7 @@ fn future_fast_requires_the_exact_enabled_openai_responses_only_variant() {
             .unwrap()
             .extend(patch.as_object().unwrap().clone());
         let catalog = models::github(
+            Profile::Standard,
             json!({"data": [model("gpt-future", true), candidate]}),
             "user",
         )

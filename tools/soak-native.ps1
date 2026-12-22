@@ -35,7 +35,7 @@ $executable = Join-Path $root "target\$target\release\examples\soak_fixture.exe"
 function Get-SourceIdentity {
     $paths = @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
         'crates\adapter-runtime\Cargo.toml', 'crates\adapter-protocol\Cargo.toml',
-        'tools\soak-native.ps1')
+        'crates\adapter-runtime\replay\src\gate.rt', 'tools\soak-native.ps1')
     foreach ($directory in @('crates\adapter-runtime\src', 'crates\adapter-runtime\examples',
             'crates\adapter-protocol\src')) {
         $paths += Get-ChildItem -LiteralPath (Join-Path $root $directory) -Recurse -File -Filter '*.rs' |

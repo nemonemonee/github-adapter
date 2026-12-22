@@ -217,7 +217,7 @@ pub fn validate_background(options: &Options) -> Result<()> {
         || options.launch == Some(Launch::Chatgpt)
     {
         return Err(AdapterError::invalid(
-            "Background start supports noninteractive auto/serve/mai/github and Codex only. Run login, account, setup, restore, doctor, apps, recover, models, or interactive selection as explicit foreground commands.",
+            "Background start supports noninteractive auto/serve/mai/github and Codex only. Run freehand, login, account, setup, restore, doctor, apps, recover, models, or interactive selection as explicit foreground commands.",
         ));
     }
     Ok(())
@@ -248,7 +248,7 @@ fn help(text: String) -> String {
     };
     match text.find("Usage:") {
         Some(start) => format!(
-            "{HOST_HELP}\n{desktop}\n\nForeground/serving options:\n{}",
+            "{HOST_HELP}\n{desktop}\n\nForeground/serving options:\n  github-adapter freehand [--preferred-model ID] [--port PORT]\n  Print Freehand connection JSON and serve personal GitHub Responses. Default: gpt-6.3-astra.\n\n{}",
             &text[start..]
         ),
         None => text,

@@ -2,11 +2,12 @@
 
 # GitHub Adapter
 
-Use **Codex and Claude Code with your GitHub Copilot account**.
+Use **Freehand, Codex and Claude Code with your GitHub Copilot account**.
 
 GitHub Adapter connects your coding client to Copilot and stores account
 credentials in Windows Credential Manager or macOS Keychain.
-Open the desktop app to connect Codex. Quit it to restore your normal settings.
+Run `github-adapter freehand` for a [personal Freehand connection](docs/usage.md#connect-freehand).
+The desktop app still connects Codex and restores your settings on Quit.
 
 **0.2.0 preview for personal testing.** A stable release is pending. Windows and
 macOS source are included; native desktop and live-client validation remain open.
@@ -20,6 +21,7 @@ macOS source are included; native desktop and live-client validation remain open
 
 - A native desktop app and CLI, with no Python or Node runtime requirement.
 - GitHub device sign-in and account checks.
+- A Freehand profile with streaming tools and per-model context and reasoning settings.
 - A local Responses, Chat Completions, and supported Anthropic Messages endpoint.
 - Codex settings that return to normal after Quit, with protection for your edits.
 - Live account model discovery and Fast mode when Copilot advertises an eligible variant.
@@ -29,13 +31,16 @@ An existing MAI proxy can also be used. Personal Copilot works independently of 
 
 ## Get started
 
-You need Codex or Claude Code installed separately, a GitHub account with access
-to the desired Copilot models, and a package for your computer.
+Install your coding client separately. You need a GitHub account with access
+to the desired Copilot models. For Freehand, use a [source build](docs/development.md)
+that lists `freehand` in `github-adapter --help`.
 
 1. [Install the adapter](docs/install.md).
 2. Run `github-adapter login` and complete GitHub's device sign-in.
-3. Open **GitHub Adapter**. It connects Codex and opens the app.
-4. Choose **Quit — restore normal Codex** when you are finished.
+3. Choose your client:
+   - [Freehand](docs/usage.md#connect-freehand): run `github-adapter freehand` and use the printed settings.
+   - [Codex](docs/usage.md#connect-codex): open **GitHub Adapter**. Choose **Quit — restore normal Codex** when finished.
+   - [Claude Code](docs/usage.md#claude-code): run `github-adapter github --setup --client claude`.
 
 The [installation guide](docs/install.md) shows the CLI path for each platform.
 See [Everyday use](docs/usage.md) for foreground serving, Claude Code, provider
@@ -57,8 +62,9 @@ Personal mode sends prompts, source snippets, attachments and tool results to
 GitHub Copilot through the selected account. Select MAI explicitly for work that
 must use that provider. Automatic mode can choose either configured provider.
 
-The adapter listens on loopback at `127.0.0.1:5001`. Other local processes can use
-its inference endpoint. Management commands are restricted to the current user.
+The adapter listens on loopback. The default is `127.0.0.1:5001`, except that
+`freehand` chooses an available port. Other local processes can use the inference
+endpoint. Management commands are restricted to the current user.
 
 Copilot compatibility endpoints can change. Available models and capabilities
 depend on your account. See [Compatibility](docs/compatibility.md) for supported

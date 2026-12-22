@@ -207,22 +207,36 @@ impl SseDecoder {
                 AdapterError::upstream("Copilot exceeded the cumulative stream byte limit.")
             })?;
         let mut events = Vec::new();
-        for &byte in bytes {
-            if self.pending_cr {
-                self.pending_cr = false;
-                if byte == b'\n' {
-                    self.count_byte()?;
-                    self.end_line(&mut events)?;
-                    continue;
+        // Account for raw bytes, including both halves of CRLF. Delay a
+        // trailing CR until we know whether the next chunk begins with LF.
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            if std::mem::take(&mut self.pending_cr) {
+                if let Some(after) = rest.strip_prefix(b"\n") {
+                    self.count_bytes(1)?;
+                    rest = after;
                 }
                 self.end_line(&mut events)?;
+                continue;
             }
-            self.count_byte()?;
-            match byte {
-                b'\r' => self.pending_cr = true,
-                b'\n' => self.end_line(&mut events)?,
-                _ => self.line.push(byte),
+            let Some(at) = memchr::memchr2(b'\r', b'\n', rest) else {
+                self.count_bytes(rest.len())?;
+                self.line.extend_from_slice(rest);
+                break;
+            };
+            self.count_bytes(at + 1)?;
+            let (text, ending) = rest.split_at(at);
+            if ending[0] == b'\r' {
+                self.pending_cr = true;
+                self.line.extend_from_slice(text);
+            } else if self.line.is_empty() {
+                // Complete LF-terminated lines need no staging buffer.
+                self.consume_bytes(text, &mut events)?;
+            } else {
+                self.line.extend_from_slice(text);
+                self.end_line(&mut events)?;
             }
+            rest = &ending[1..];
         }
         Ok(events)
     }
@@ -239,10 +253,10 @@ impl SseDecoder {
         Ok(events)
     }
 
-    fn count_byte(&mut self) -> Result<()> {
+    fn count_bytes(&mut self, count: usize) -> Result<()> {
         self.event_bytes = self
             .event_bytes
-            .checked_add(1)
+            .checked_add(count)
             .filter(|size| *size <= self.limits.max_event_bytes)
             .ok_or_else(|| {
                 AdapterError::upstream("Copilot returned an oversized streaming event.")
@@ -252,18 +266,15 @@ impl SseDecoder {
 
     fn end_line(&mut self, events: &mut Vec<SseEvent>) -> Result<()> {
         let mut bytes = std::mem::take(&mut self.line);
-        let result = match std::str::from_utf8(&bytes) {
-            Ok(line) => self.consume_line(line, events),
-            Err(_) => Err(AdapterError::upstream(
-                "Copilot returned invalid streaming text.",
-            )),
-        };
+        let result = self.consume_bytes(&bytes, events);
         bytes.clear();
         self.line = bytes;
         result
     }
 
-    fn consume_line(&mut self, line: &str, events: &mut Vec<SseEvent>) -> Result<()> {
+    fn consume_bytes(&mut self, bytes: &[u8], events: &mut Vec<SseEvent>) -> Result<()> {
+        let line = std::str::from_utf8(bytes)
+            .map_err(|_| AdapterError::upstream("Copilot returned invalid streaming text."))?;
         let line = if self.first_line {
             self.first_line = false;
             line.strip_prefix('\u{feff}').unwrap_or(line)

@@ -1,6 +1,8 @@
 //! Narrow compatibility at provider boundaries, without a generic proxy fallback.
 use super::*;
+use crate::rate_limit;
 use reqwest::Method;
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING};
 
 fn remote_id(id: &str) -> Result<()> {
     if id.is_empty()

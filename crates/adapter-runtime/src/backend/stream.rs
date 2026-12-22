@@ -1,5 +1,6 @@
 //! Protocol-specific stream and resource validation, independent of backend state.
 
+use crate::policy::{Delivery, Gate, ReplayPolicy};
 use crate::transport::{self, Redaction};
 use adapter_protocol::chat_stream::ChatResponseStream;
 use adapter_protocol::identity::NativeStream;
@@ -7,9 +8,7 @@ use adapter_protocol::sse::SseEvent;
 use adapter_protocol::{AdapterError, Result, Value};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt};
-use reqwest::Response;
-use reqwest::header::CONTENT_ENCODING;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<SseEvent>> + Send + 'static>>;
@@ -67,13 +66,13 @@ pub(super) fn terminal_kind(response: &Value) -> Result<String> {
     }
 }
 
-pub(super) fn terminal_value(event: &SseEvent) -> Result<Value> {
+pub(super) fn terminal_value(mut event: SseEvent) -> Result<Value> {
     event
         .data
-        .as_ref()
-        .and_then(|data| data.get("response"))
+        .as_mut()
+        .and_then(|data| data.get_mut("response"))
         .filter(|value| value.is_object())
-        .cloned()
+        .map(Value::take)
         .ok_or_else(|| AdapterError::upstream("The upstream omitted its Responses resource."))
 }
 
@@ -118,110 +117,153 @@ pub(super) fn resource_value(value: Value, usage: ResourceUse) -> Result<Value> 
     if terminal {
         state.finish()?;
     }
-    terminal_value(&event)
-}
-
-pub(super) fn compressed(response: &Response) -> bool {
-    response
-        .headers()
-        .get(CONTENT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("zstd"))
+    terminal_value(event)
 }
 
 pub(super) fn redacted_stream(stream: FrameStream, redaction: Redaction) -> FrameStream {
     Box::pin(stream.map(move |event| event.map_err(|error| redaction.error(error))))
 }
 
+/// Freehand 0.1.6 substitutes any observed item.done snapshots for *all* of
+/// response.output. Give it one validated terminal list, not a partial or
+/// repeated list. Keep only opaque reasoning needed for the next turn.
+#[derive(Default)]
+pub(super) struct FreehandOutput {
+    reasoning: BTreeMap<usize, Value>,
+}
+
+impl FreehandOutput {
+    // Only called *after* NativeStream checked indexes, identity and coverage.
+    fn publish(&mut self, event: &mut SseEvent) -> bool {
+        if event.kind == "response.output_item.done" {
+            if let Some(data) = &mut event.data
+                && data["item"]["type"] == "reasoning"
+                && data["item"]["encrypted_content"].is_string()
+                && let Some(index) = data["output_index"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+            {
+                self.reasoning
+                    .insert(index, data["item"]["encrypted_content"].take());
+            }
+            return false;
+        }
+        if is_terminal(event)
+            && let Some(data) = &mut event.data
+        {
+            for (index, content) in std::mem::take(&mut self.reasoning) {
+                let item = &mut data["response"]["output"][index];
+                if item["type"] == "reasoning" && item["encrypted_content"].is_null() {
+                    item["encrypted_content"] = content;
+                }
+            }
+        }
+        true
+    }
+}
+
 pub(super) enum Mode {
     Native {
+        freehand: Option<FreehandOutput>,
         state: Box<NativeStream>,
-        terminal: bool,
     },
-    Bridge {
-        state: Box<ChatResponseStream>,
-        done: bool,
-    },
+    Bridge(Box<ChatResponseStream>),
     Direct(DirectChat),
 }
 
 impl Mode {
-    pub(super) fn native() -> Self {
+    pub(super) fn native(profile: super::Profile) -> Self {
         Self::Native {
+            freehand: (profile == super::Profile::Freehand).then(FreehandOutput::default),
             state: Box::default(),
-            terminal: false,
         }
     }
     pub(super) fn bridge(request: &Value) -> Result<Self> {
-        Ok(Self::Bridge {
-            state: Box::new(ChatResponseStream::new(request, None)?),
-            done: false,
-        })
+        Ok(Self::Bridge(Box::new(ChatResponseStream::new(
+            request, None,
+        )?)))
     }
+
     pub(super) fn direct(&self) -> bool {
         matches!(self, Self::Direct(_))
     }
-    pub(super) fn complete(&self) -> bool {
-        match self {
-            Self::Native { terminal, .. } => *terminal,
-            Self::Bridge { done, .. } => *done,
-            Self::Direct(state) => state.done,
-        }
-    }
+
     pub(super) fn start(&mut self) -> Result<Vec<SseEvent>> {
         match self {
-            Self::Bridge { state, .. } => state.start(),
+            Self::Bridge(state) => state.start(),
             _ => Ok(Vec::new()),
         }
     }
-    pub(super) fn batch(&mut self, events: Vec<SseEvent>) -> Result<Vec<SseEvent>> {
-        let mut result = Vec::new();
-        for event in events {
-            match self {
-                Self::Native { state, terminal } => {
-                    let event = state.push(event)?;
-                    if event.done || (*terminal && event.comment.is_some()) {
-                        continue;
-                    }
-                    if is_terminal(&event) {
-                        *terminal = true;
-                    }
-                    result.push(event);
+
+    /// Responses has a resource terminal and an optional [DONE] trailer.
+    /// Chat uses [DONE] itself as the terminal. Comments never reopen either.
+    pub(super) fn batch(
+        &mut self,
+        events: Vec<SseEvent>,
+        pending: &mut Option<SseEvent>,
+    ) -> Result<Vec<SseEvent>> {
+        let mut ready = Vec::with_capacity(events.len());
+        for mut event in events {
+            let terminal = if let Self::Native { state, freehand } = self {
+                event = state.push(event)?;
+                if event.done
+                    || freehand
+                        .as_mut()
+                        .is_some_and(|view| !view.publish(&mut event))
+                {
+                    continue;
                 }
-                Self::Bridge { state, done } => {
-                    if event.comment.is_some() {
-                        if !*done {
-                            result.push(event);
-                        }
-                    } else if *done {
-                        return Err(AdapterError::upstream(
-                            "The Chat stream sent data after [DONE].",
-                        ));
-                    } else if event.done {
-                        result.extend(state.finish()?);
-                        *done = true;
-                    } else if let Some(data) = event.data {
-                        result.extend(state.feed(&data)?);
-                    }
+                is_terminal(&event)
+            } else {
+                event.done
+            };
+            if event.comment.is_some() {
+                if pending.is_none() {
+                    ready.push(event);
                 }
-                Self::Direct(state) => {
-                    if state.accept(&event)? {
-                        result.push(event);
-                    }
+                continue;
+            }
+            match Gate::delivery(pending.is_some(), terminal) {
+                Delivery::Reject => {
+                    return Err(AdapterError::upstream(
+                        "The stream sent data after its terminal.",
+                    ));
                 }
+                Delivery::Hold => *pending = Some(event),
+                Delivery::Forward => match self {
+                    Self::Native { .. } => ready.push(event),
+                    Self::Bridge(state) => {
+                        let data = event
+                            .data
+                            .ok_or_else(|| AdapterError::upstream("Missing Chat chunk."))?;
+                        ready.extend(state.feed(&data)?);
+                    }
+                    Self::Direct(state) => {
+                        state.accept(&event)?;
+                        ready.push(event);
+                    }
+                },
             }
         }
-        Ok(result)
+        Ok(ready)
     }
-    pub(super) fn finish(&mut self) -> Result<()> {
+
+    /// Called only after the last body byte, decompression trailer and SSE line.
+    pub(super) fn finish(&mut self, pending: Option<SseEvent>) -> Result<Vec<SseEvent>> {
+        let terminal = pending.ok_or_else(|| {
+            AdapterError::upstream("The upstream closed the stream before its terminal event.")
+        })?;
         match self {
-            Self::Native { state, .. } => state.finish(),
-            Self::Bridge { done: true, .. } => Ok(()),
-            Self::Direct(state) if state.done => Ok(()),
-            _ => Err(AdapterError::upstream(
-                "The Chat stream closed before [DONE].",
-            )),
+            Self::Native { state, .. } => state.finish()?,
+            Self::Bridge(state) => return state.finish(),
+            Self::Direct(state) if state.seen.is_empty() || state.seen != state.finished => {
+                return Err(AdapterError::upstream(
+                    "The Chat stream ended before its finish reasons.",
+                ));
+            }
+            Self::Direct(_) => {}
         }
+        Ok(vec![terminal])
     }
 }
 
@@ -230,28 +272,10 @@ pub(super) struct DirectChat {
     id: Option<String>,
     seen: BTreeSet<u64>,
     finished: BTreeSet<u64>,
-    done: bool,
 }
 
 impl DirectChat {
-    fn accept(&mut self, event: &SseEvent) -> Result<bool> {
-        if event.comment.is_some() {
-            return Ok(!self.done);
-        }
-        if self.done {
-            return Err(AdapterError::upstream(
-                "The Chat stream sent data after [DONE].",
-            ));
-        }
-        if event.done {
-            if self.seen.is_empty() || self.seen != self.finished {
-                return Err(AdapterError::upstream(
-                    "The Chat stream ended before its finish reasons.",
-                ));
-            }
-            self.done = true;
-            return Ok(true);
-        }
+    fn accept(&mut self, event: &SseEvent) -> Result<()> {
         let data = event
             .data
             .as_ref()
@@ -314,7 +338,7 @@ impl DirectChat {
                 self.finished.insert(index);
             }
         }
-        Ok(true)
+        Ok(())
     }
 }
 

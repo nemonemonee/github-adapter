@@ -1,9 +1,13 @@
+mod freehand;
+mod publication;
+
 use super::*;
 use crate::selection::Capability;
 use crate::test_support::{
     CacheFile, Fixture, Recorded, Reply, authorization, frames, model, response,
 };
-use futures_util::TryStreamExt;
+use adapter_protocol::sse::SseDecoder;
+use futures_util::{StreamExt, TryStreamExt};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
@@ -15,6 +19,14 @@ async fn github(
     records: Vec<Value>,
     handler: impl Fn(&Recorded, &Url) -> Reply + Send + Sync + 'static,
 ) -> (Fixture, Arc<Backend>) {
+    github_for(Profile::Standard, records, handler).await
+}
+
+async fn github_for(
+    profile: Profile,
+    records: Vec<Value>,
+    handler: impl Fn(&Recorded, &Url) -> Reply + Send + Sync + 'static,
+) -> (Fixture, Arc<Backend>) {
     let fixture = Fixture::start(move |request, origin| match request.path.as_str() {
         "/user" => Reply::json(json!({"login": "Personal-User"})),
         "/copilot_internal/v2/token" => Reply::json(authorization(origin, "fixture-service")),
@@ -23,6 +35,7 @@ async fn github(
     })
     .await;
     let backend = Backend::github(
+        profile,
         Credential::new("personal-user".into(), "fixture-oauth".into()).unwrap(),
         AuthClient::fixture(fixture.origin.clone()).unwrap(),
         &context(),
@@ -114,6 +127,7 @@ async fn failed_catalog_refresh_cannot_serve_stale_models() {
     })
     .await;
     let backend = Backend::github(
+        Profile::Standard,
         Credential::new("user".into(), "fixture-oauth".into()).unwrap(),
         AuthClient::fixture(fixture.origin.clone()).unwrap(),
         &context(),
@@ -151,6 +165,7 @@ async fn endpoint_refresh_rebinds_catalogs_and_rejects_foreign_endpoint_history(
     })
     .await;
     let backend = Backend::github(
+        Profile::Standard,
         Credential::new("user".into(), "fixture-oauth".into()).unwrap(),
         AuthClient::fixture(fixture.origin.clone()).unwrap(),
         &context(),
@@ -195,8 +210,8 @@ async fn terminal_framing_and_output_budgets_are_checked_before_retaining_histor
     .await;
     let payload = json!({"model": "m", "input": "x"});
     let context = context();
-    let prepared = backend
-        .prepare(&payload, RequestKind::Responses { stream: true }, &context)
+    let mut prepared = backend
+        .prepare(payload, RequestKind::Responses { stream: true }, &context)
         .await
         .unwrap();
     let mut event = SseEvent::json(
@@ -212,13 +227,7 @@ async fn terminal_framing_and_output_budgets_are_checked_before_retaining_histor
     );
     assert_eq!(
         backend
-            .retain_event(
-                &payload,
-                &prepared,
-                event,
-                &mut OutputBudget::default(),
-                &context
-            )
+            .retain_event(&mut prepared, event, &mut OutputBudget::default(), &context)
             .unwrap_err()
             .status,
         502
@@ -233,7 +242,7 @@ async fn terminal_framing_and_output_budgets_are_checked_before_retaining_histor
     };
     assert_eq!(
         backend
-            .retain_event(&payload, &prepared, event, &mut budget, &context)
+            .retain_event(&mut prepared, event, &mut budget, &context)
             .unwrap_err()
             .status,
         502
@@ -257,10 +266,13 @@ async fn declined_history_reframes_and_charges_the_actual_store_false_terminal()
     .unwrap();
     let ctx = context();
     let payload = json!({"model":"m","input":"hello"});
-    let prepared = backend
-        .prepare(&payload, RequestKind::Responses { stream: true }, &ctx)
-        .await
-        .unwrap();
+    let prepare = || {
+        backend.prepare(
+            payload.clone(),
+            RequestKind::Responses { stream: true },
+            &ctx,
+        )
+    };
     let event = SseEvent::json(
         "response.completed",
         json!({
@@ -269,15 +281,23 @@ async fn declined_history_reframes_and_charges_the_actual_store_false_terminal()
     );
     let mut budget = OutputBudget::default();
     let frame = backend
-        .retain_event(&payload, &prepared, event.clone(), &mut budget, &ctx)
+        .retain_event(
+            &mut prepare().await.unwrap(),
+            event.clone(),
+            &mut budget,
+            &ctx,
+        )
         .unwrap();
     let decoded = SseDecoder::default().push(&frame.bytes).unwrap();
-    assert_eq!(terminal_value(&decoded[0]).unwrap()["store"], false);
     assert_eq!(decoded[0], frame.event);
+    assert_eq!(
+        terminal_value(decoded.into_iter().next().unwrap()).unwrap()["store"],
+        false
+    );
     assert_eq!(budget.bytes, frame.bytes.len());
     budget.bytes = adapter_protocol::sse::MAX_SSE_STREAM_BYTES - frame.bytes.len() + 1;
     let error = backend
-        .retain_event(&payload, &prepared, event, &mut budget, &ctx)
+        .retain_event(&mut prepare().await.unwrap(), event, &mut budget, &ctx)
         .unwrap_err();
     assert_eq!(error.status, 502);
     assert_eq!(backend.history.statistics().unwrap()["entries"], 0);
@@ -366,8 +386,12 @@ fn capability_states_and_checked_catalog_quotas_are_not_guessed() {
     supported["capabilities"]["limits"] = json!({
         "max_context_window_tokens": 1_000_000, "max_prompt_tokens": 872_000, "max_output_tokens": u64::MAX,
     });
-    let catalog =
-        models::github(json!({"data": [unknown, unsupported, supported]}), "user").unwrap();
+    let catalog = models::github(
+        Profile::Standard,
+        json!({"data": [unknown, unsupported, supported]}),
+        "user",
+    )
+    .unwrap();
     assert!(matches!(catalog.models[0].tools, Capability::Unknown));
     assert!(matches!(catalog.models[0].reasoning, Capability::Unknown));
     assert!(matches!(catalog.models[1].tools, Capability::Unsupported));
@@ -403,7 +427,7 @@ fn capability_states_and_checked_catalog_quotas_are_not_guessed() {
     for invalid in [json!(false), json!(-1), json!(1.5), json!("100")] {
         let mut record = model("bad", true);
         record["capabilities"]["limits"]["max_output_tokens"] = invalid;
-        assert!(models::github(json!({"data": [record]}), "user").is_err());
+        assert!(models::github(Profile::Standard, json!({"data": [record]}), "user").is_err());
     }
 }
 
@@ -419,6 +443,7 @@ fn disabled_hidden_incompatible_and_duplicate_models_are_not_advertised() {
     wrong_endpoint["supported_endpoints"] =
         json!(["https://elsewhere.invalid/responses", "/unknown"]);
     let catalog = models::github(
+        Profile::Standard,
         json!({"data": [hidden, disabled, embedding, wrong_endpoint, model("ok", true)]}),
         "user",
     )
@@ -426,7 +451,7 @@ fn disabled_hidden_incompatible_and_duplicate_models_are_not_advertised() {
     assert_eq!(catalog.models.len(), 1);
     assert_eq!(catalog.models[0].id, "ok");
     assert_eq!(
-        models::github(json!({"data": []}), "user")
+        models::github(Profile::Standard, json!({"data": []}), "user")
             .err()
             .unwrap()
             .status,
@@ -434,6 +459,7 @@ fn disabled_hidden_incompatible_and_duplicate_models_are_not_advertised() {
     );
     assert!(
         models::github(
+            Profile::Standard,
             json!({"data": [model("same", true), model("same", true)]}),
             "user"
         )
@@ -557,7 +583,7 @@ async fn native_streams_are_incremental_normalized_and_retained_before_terminal_
     while let Some(event) = events.next().await {
         let event = event.unwrap();
         if is_terminal(&event) {
-            let value = terminal_value(&event).unwrap();
+            let value = terminal_value(event).unwrap();
             assert_eq!(value["id"], "resp_first");
             assert_eq!(value["output"][0]["id"], "msg_first");
             assert_eq!(value["output"][0]["content"][0]["text"], "againagain");
@@ -727,7 +753,7 @@ async fn chat_bridge_streams_real_fragments_waits_for_done_and_preserves_usage()
     assert_eq!(backend.history.statistics().unwrap()["entries"], 0);
     gate.notify_one();
     let remaining = events.try_collect::<Vec<_>>().await.unwrap();
-    let terminal = terminal_value(remaining.last().unwrap()).unwrap();
+    let terminal = terminal_value(remaining.into_iter().next_back().unwrap()).unwrap();
     assert_eq!(terminal["output"][1]["call_id"], "call_one");
     assert_eq!(terminal["output"][1]["name"], "lookup");
     assert_eq!(terminal["output"][1]["arguments"], "{\"key\":1}");
@@ -795,7 +821,7 @@ async fn buffered_chat_fallback_and_direct_chat_keep_their_own_protocols() {
         .unwrap();
     assert_eq!(events.last().unwrap().kind, "response.completed");
     assert_eq!(
-        terminal_value(events.last().unwrap()).unwrap()["output_text"],
+        terminal_value(events.into_iter().next_back().unwrap()).unwrap()["output_text"],
         "one"
     );
     assert_eq!(inference_requests(&fixture).len(), 2);
@@ -935,31 +961,51 @@ async fn zstd_native_streams_verify_the_compression_frame_before_retention() {
     let mut all = first;
     all.extend(last);
     let encoded = zstd::stream::encode_all(frames(&all).as_slice(), 0).unwrap();
-    for truncated in [false, true] {
+    for (truncated, trailing) in [(false, false), (true, false), (true, true)] {
         let mut bytes = encoded.clone();
-        if truncated {
+        if trailing {
+            // The terminal event has already decoded. Only draining the next
+            // incomplete zstd frame can distinguish this from success.
+            bytes.extend_from_slice(&encoded[..3]);
+        } else if truncated {
             bytes.pop();
         }
-        let (_fixture, backend) = github(vec![model("m", true)], move |_, _| {
-            Reply::raw(200, "text/event-stream", bytes.clone()).header("Content-Encoding", "zstd")
-        })
-        .await;
-        let result = backend
-            .clone()
-            .stream_responses(json!({"model": "m", "input": "x"}), context())
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
+        for streaming in [false, true] {
+            let body = bytes.clone();
+            let (_fixture, backend) = github(vec![model("m", true)], move |_, _| {
+                Reply::raw(200, "text/event-stream", body.clone())
+                    .header("Content-Encoding", "zstd")
+            })
             .await;
-        if truncated {
-            assert_eq!(result.unwrap_err().status, 502);
-            assert_eq!(backend.history.statistics().unwrap()["entries"], 0);
-        } else {
-            assert_eq!(
-                terminal_value(result.unwrap().last().unwrap()).unwrap()["id"],
-                "resp_first"
-            );
-            assert_eq!(backend.history.statistics().unwrap()["entries"], 1);
+            let input = json!({"model":"m", "input":"x"});
+            let result = if streaming {
+                let mut stream = backend
+                    .clone()
+                    .stream_responses(input, context())
+                    .await
+                    .unwrap();
+                let mut terminal = None;
+                while let Some(event) = stream.next().await {
+                    match event {
+                        Ok(event) if is_terminal(&event) => {
+                            assert!(!truncated, "provisional success escaped before EOF");
+                            terminal = Some(terminal_value(event));
+                        }
+                        Err(error) => terminal = Some(Err(error)),
+                        _ => {}
+                    }
+                }
+                terminal.expect("terminal response or explicit error")
+            } else {
+                backend.complete_responses(input, context()).await
+            };
+            if truncated {
+                assert_eq!(result.unwrap_err().status, 502);
+                assert_eq!(backend.history.statistics().unwrap()["entries"], 0);
+            } else {
+                assert_eq!(result.unwrap()["id"], "resp_first");
+                assert_eq!(backend.history.statistics().unwrap()["entries"], 1);
+            }
         }
     }
 }
@@ -1198,6 +1244,7 @@ async fn rejected_service_tokens_invalidate_once_without_replaying_inference() {
     })
     .await;
     let backend = Backend::github(
+        Profile::Standard,
         Credential::new("user".into(), "fixture-oauth".into()).unwrap(),
         AuthClient::fixture(fixture.origin.clone()).unwrap(),
         &context(),
@@ -1319,8 +1366,7 @@ async fn typed_request_kinds_preserve_native_bridge_chat_and_compaction_dispatch
             payload["input"] = json!("hello");
         }
         payload["stream"] = json!(kind != RequestKind::Compaction && !kind.stream());
-        let original = payload.clone();
-        let prepared = backend.prepare(&payload, kind, &context()).await.unwrap();
+        let prepared = backend.prepare(payload, kind, &context()).await.unwrap();
         let outgoing: Value = serde_json::from_slice(&prepared.outgoing.body).unwrap();
         assert_eq!(prepared.native, native, "{kind:?}");
         assert_eq!(outgoing["stream"], stream, "{kind:?}");
@@ -1334,7 +1380,6 @@ async fn typed_request_kinds_preserve_native_bridge_chat_and_compaction_dispatch
         if matches!(kind, RequestKind::Responses { stream: true }) && !native {
             assert_eq!(outgoing["stream_options"], json!({"include_usage": true}));
         }
-        assert_eq!(payload, original);
     }
     assert!(inference_requests(&fixture).is_empty());
     assert_eq!(fixture.requests().len(), 3);
@@ -1666,7 +1711,7 @@ async fn codex_image_tools_are_filtered_before_chat_translation() {
     }]);
     let prepared = backend
         .prepare(
-            &json!({
+            json!({
                 "model": "chat", "input": "code",
                 "tools": [codex_image_tool(), supported], "tool_choice": "required"
             }),
@@ -1680,7 +1725,7 @@ async fn codex_image_tools_are_filtered_before_chat_translation() {
     assert_eq!(outgoing["tool_choice"], "required");
     let prepared = backend
         .prepare(
-            &json!({
+            json!({
                 "model": "chat", "messages": [{"role": "user", "content": "code"}],
                 "tools": [
                     {"type": "function", "function": {"name": "image_gen.imagegen", "parameters": {}}},
@@ -2120,7 +2165,7 @@ async fn tool_first_streamed_history_can_continue_through_the_selected_bridge() 
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    let first = terminal_value(events.last().unwrap()).unwrap();
+    let first = terminal_value(events.into_iter().next_back().unwrap()).unwrap();
     assert_eq!(first["output"][0]["type"], "function_call");
     assert_eq!(first["output"][1]["type"], "message");
     let next = backend.complete_responses(json!({"model":"chat","previous_response_id":first["id"],"input":[{"type":"function_call_output","call_id":"call_first","output":"found"}]}), context()).await.unwrap();

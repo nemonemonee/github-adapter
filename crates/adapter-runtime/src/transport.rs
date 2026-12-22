@@ -7,7 +7,6 @@ use futures_util::{Stream, StreamExt};
 use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response};
 use std::fmt;
-use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -388,76 +387,6 @@ pub(crate) async fn read_json(
             format!("{operation} returned a malformed JSON response."),
         )
     })
-}
-
-pub(crate) fn encode(value: &Value, limit: usize) -> Result<Vec<u8>> {
-    let mut pending = vec![(value, 0)];
-    while let Some((value, depth)) = pending.pop() {
-        match value {
-            Value::Array(values) => {
-                if depth >= adapter_protocol::json::MAX_JSON_DEPTH {
-                    return Err(AdapterError::invalid(
-                        "The request exceeds the JSON nesting limit.",
-                    ));
-                }
-                pending.extend(values.iter().map(|value| (value, depth + 1)));
-            }
-            Value::Object(values) => {
-                if depth >= adapter_protocol::json::MAX_JSON_DEPTH {
-                    return Err(AdapterError::invalid(
-                        "The request exceeds the JSON nesting limit.",
-                    ));
-                }
-                pending.extend(values.values().map(|value| (value, depth + 1)));
-            }
-            Value::Number(number) => {
-                let spelling = number.to_string();
-                if spelling.len() > adapter_protocol::json::MAX_NUMBER_BYTES
-                    || spelling.parse::<serde_json::Number>().is_err()
-                {
-                    return Err(AdapterError::invalid(
-                        "The request contains an invalid or oversized JSON number.",
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    struct Limited {
-        bytes: Vec<u8>,
-        limit: usize,
-        exceeded: bool,
-    }
-    impl Write for Limited {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-                self.exceeded = true;
-                return Err(io::Error::other("request limit"));
-            }
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut output = Limited {
-        bytes: Vec::new(),
-        limit,
-        exceeded: false,
-    };
-    if serde_json::to_writer(&mut output, value).is_err() {
-        return Err(if output.exceeded {
-            AdapterError::new(
-                413,
-                "request_too_large",
-                "The expanded request exceeds the 64 MiB limit.",
-            )
-        } else {
-            AdapterError::invalid("The request must contain valid JSON values.")
-        });
-    }
-    Ok(output.bytes)
 }
 
 pub(crate) fn request_id() -> String {

@@ -46,7 +46,7 @@ pub async fn dispatch<S: Services>(
         Command::Login | Command::Logout | Command::Account => {
             account_command(services, &options, &cancellation).await
         }
-        Command::Serve => serve_command(services, options, cancellation).await,
+        Command::Serve | Command::Freehand => serve_command(services, options, cancellation).await,
         Command::Models => {
             if options.choose_provider {
                 options.provider = match services.choose_provider().await? {

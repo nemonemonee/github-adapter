@@ -6,6 +6,7 @@ pub mod context;
 pub mod history;
 mod http_routes;
 pub mod images;
+mod policy;
 mod rate_limit;
 pub mod selection;
 pub mod server;

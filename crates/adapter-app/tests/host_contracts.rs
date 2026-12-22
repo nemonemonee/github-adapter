@@ -459,6 +459,7 @@ fn entry_routes_only_requested_background_commands() {
     }
     for args in [
         vec!["adapter", "start", "login"],
+        vec!["adapter", "start", "freehand"],
         vec!["adapter", "start", "setup"],
         vec!["adapter", "start", "serve", "--choose-provider"],
         vec!["adapter", "start", "serve", "--launch", "chatgpt"],
@@ -478,6 +479,7 @@ fn entry_routes_only_requested_background_commands() {
         };
         assert!(text.contains("github-adapter-host.exe"));
         assert!(text.contains("CLI start reuses a compatible host"));
+        assert!(text.contains("github-adapter freehand"));
         assert!(!text.contains("not implemented"));
     }
 }

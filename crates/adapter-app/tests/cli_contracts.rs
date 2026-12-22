@@ -43,6 +43,9 @@ fn parsed(arguments: &[&str]) -> Options {
 }
 
 fn model(id: &str) -> Value {
+    if id == "gpt-6.3-astra" {
+        return json!({"slug":id,"context_window":32000,"default_reasoning_level":"max","supported_reasoning_levels":[{"effort":"max"}]});
+    }
     json!({
         "slug": id, "context_window": 4096,
         "default_reasoning_level": "high",
@@ -334,11 +337,12 @@ impl Services for FakeServices {
     ) -> BoxFuture<'_, Result<Self::Connected>> {
         Box::pin(async move {
             let _guard = context.cancel_on_drop();
+            let freehand = matches!(config, BackendConfig::Freehand { .. });
             let (scope, token) = match config {
                 BackendConfig::Mai { upstream, .. } => {
                     (AccountScope::new(Provider::Mai, upstream)?, None)
                 }
-                BackendConfig::Github { credential } => (
+                BackendConfig::Freehand { credential } | BackendConfig::Github { credential } => (
                     AccountScope::new(Provider::Github, credential.login.clone())?,
                     Some(credential.token().to_owned()),
                 ),
@@ -383,6 +387,9 @@ impl Services for FakeServices {
                 "account":if scope.provider == Provider::Github { json!(scope.account) } else { Value::Null },
                 "upstream":if scope.provider == Provider::Mai { scope.account.as_str() } else { "https://api.githubcopilot.com" }
             });
+            if freehand {
+                health["profile"] = json!("freehand");
+            }
             if bad_health {
                 health["engine"] = json!("different-process");
             }
@@ -1672,4 +1679,132 @@ async fn native_foreground_cli_serves_real_api_routes_against_only_a_synthetic_m
             .exists()
     );
     assert!(!fixture.services.paths.backup_dir.exists());
+}
+
+#[tokio::test]
+async fn freehand_verifies_personal_listener_before_printing_a_reusable_connection() {
+    let options = parsed(&["freehand"]);
+    assert_eq!(options.command, Command::Freehand);
+    assert_eq!(options.address.port(), 0);
+    assert_eq!(parsed(&["github"]).address.port(), 5001);
+    assert_eq!(parsed(&["freehand", "--port", "5009"]).address.port(), 5009);
+    assert_eq!(options.provider, ProviderMode::Github);
+    assert!(!options.setup && options.launch.is_none());
+    assert_eq!(options.preferred_models, ["gpt-6.3-astra"]);
+    for args in [
+        &["freehand", "--provider", "mai"][..],
+        &["freehand", "--choose-provider"],
+        &["freehand", "--setup"],
+        &["freehand", "--launch", "codex"],
+        &["freehand", "--upstream", "https://example.test"],
+        &["freehand", "--models-cache", "cache"],
+    ] {
+        assert!(cli::parse_from(std::iter::once("adapter").chain(args.iter().copied())).is_err());
+    }
+    for preferred in [false, true] {
+        let fixture = Fixture::new();
+        let cancel = CancellationToken::new();
+        {
+            let mut state = fixture.services.state.lock().unwrap();
+            state.github_models.push("gpt-6.3-astra".into());
+            state.cancel_on_ready = Some(cancel.clone());
+        }
+        let mut args = vec![
+            "adapter",
+            "freehand",
+            "--port",
+            "0",
+            "--github-account",
+            "alice",
+        ];
+        if preferred {
+            args.extend(["--preferred-model", "gpt-5.6-sol"]);
+        }
+        cli::run_with(&fixture.services, args, cancel)
+            .await
+            .unwrap();
+        let state = fixture.services.state.lock().unwrap();
+        let [(Output::Standard, line), (Output::Diagnostic, _)] = state.output.as_slice() else {
+            panic!("expected one connection on stdout, diagnostics only on stderr");
+        };
+        let config: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            config["model"],
+            if preferred {
+                "gpt-5.6-sol"
+            } else {
+                "gpt-6.3-astra"
+            }
+        );
+        assert_eq!(
+            config["api_base"],
+            format!("http://{}/v1", state.ready_address.unwrap())
+        );
+        assert_eq!(config["provider"], "openai-responses");
+        assert_eq!(config["auth"], "none");
+        assert!(config["api_key_env"].is_null());
+        assert_eq!(
+            config["reasoning_effort"],
+            if preferred { "high" } else { "max" }
+        );
+        assert!(config.get("context_window").is_none());
+        let options = &config["model_options"];
+        assert_eq!(
+            options["gpt-6.3-astra"],
+            json!({"context_window":32000,"reasoning_effort":"max"})
+        );
+        assert_eq!(
+            options["gpt-5.6-sol"],
+            json!({"context_window":4096,"reasoning_effort":"high"})
+        );
+        assert!(!config.to_string().contains(TOKEN));
+        assert!(state.events.contains(&"http:/v1/models".to_owned()));
+        assert!(!state.events.iter().any(|e| matches!(
+            e.as_str(),
+            "connect:mai" | "launch" | "paths" | "store:write"
+        )));
+        assert_eq!(state.events.last().unwrap(), "server-stopped");
+    }
+}
+
+#[tokio::test]
+async fn freehand_never_prints_an_unverified_or_substituted_model() {
+    for failure in ["missing", "changed", "wrong-health", "different-account"] {
+        let fixture = Fixture::new();
+        {
+            let mut state = fixture.services.state.lock().unwrap();
+            if failure != "missing" {
+                state.github_models = vec!["gpt-6.3-astra".into()];
+            }
+            state.bad_health = failure == "wrong-health";
+            state.missing_local_model = failure == "changed";
+        }
+        let account = if failure == "different-account" {
+            "bob"
+        } else {
+            "alice"
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            fixture.run(&["freehand", "--port", "0", "--github-account", account]),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err(), "{failure}");
+        assert!(fixture.output().is_empty());
+        assert!(
+            !fixture
+                .events()
+                .iter()
+                .any(|e| matches!(e.as_str(), "connect:mai" | "ready"))
+        );
+        let address = fixture
+            .services
+            .state
+            .lock()
+            .unwrap()
+            .bound_address
+            .unwrap();
+        drop(TcpListener::bind(address).await.unwrap());
+    }
 }

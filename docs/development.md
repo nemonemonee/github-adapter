@@ -114,6 +114,68 @@ Tests use isolated client profiles and synthetic providers. Native credential
 interoperability tests are explicit opt-ins. Do not use real client settings or
 send paid inference/image requests as part of the default suite.
 
+## Replay policy: Rust and Rattle
+
+[Rust](../crates/adapter-runtime/src/policy.rs) and [Rattle](../crates/adapter-runtime/replay/src/lib.rt)
+compile [one implementation](../crates/adapter-runtime/replay/src/gate.rt).
+The Rattle trait adds totality and postconditions. Rust owns the HTTP client,
+parser, memory and side effects. Cargo needs no generator, proof tool or foreign
+runtime. The native load test includes `gate.rt` in its source identity.
+
+| Decision | What Rust supplies | What the shared rule decides |
+|---|---|---|
+| [Recovery](../crates/adapter-runtime/src/backend/recovery.rs) | Decoded SSE bytes, observed output, error status | Close permanently on output or excess bytes. Only an open window and 400, 422, 500 or 502 can pass. |
+| [Delivery](../crates/adapter-runtime/src/backend/stream.rs) | Validated data frames, excluding comments and protocol trailers | Forward data, hold one terminal, reject data after it. |
+| [Retention](../crates/adapter-runtime/src/history.rs) | Current and incoming serialized sizes, byte limit | Allow an exact fit without overflowing a machine integer. |
+| [Selection](../crates/adapter-runtime/src/selection.rs) | Ranked candidates from allowed providers | Lower rank wins. In standard auto mode only, MAI wins an equal rank. Freehand supplies personal GitHub only. |
+
+The recovery window starts at 256 KiB plus one so exactly 256 KiB is eligible.
+Observe output **before** the Freehand view can hide a tool snapshot. Bound the
+encoded prelude separately. Rust also requires [opt-in recovery](configuration.md),
+a recognized rejection, replayable input, and an unused retry. The second attempt
+consumes the same owned plan and deadline, never another account.
+
+The [stream pipeline](../crates/adapter-runtime/src/backend/pipeline.rs) holds the
+terminal until HTTP and decompression finish. It drains the provisional frames
+before [committing history](../crates/adapter-runtime/src/backend/publication.rs);
+a caller can drop the stream at any yield. Keep these checks separate from the
+pure decision about frame order.
+
+Run `cargo test --locked -p adapter-runtime --lib` after changing a rule. It
+checks all `u16` statuses, every split at the retry limit, all terminal patterns
+through 16 frames, byte limits including `usize::MAX`, catalog orderings and
+[loopback cancellation cases](../crates/adapter-runtime/src/backend/tests/publication.rs).
+
+For optional research checks use a trusted, local checkout of
+[Anthropic Rattle at `3237c149`](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56).
+It is an unmaintained preview. Do not deploy its binaries, share caches or
+run it on untrusted code. In a Linux sandbox, set `RATTLE` to the checkout root,
+not its `rattle/` subdirectory. Use paths without spaces and the upstream Rust
+toolchain for AnTT. From this repository:
+
+```sh
+(cd "$RATTLE/antt" && cargo build --locked --release -p antt -p antt-core)
+bash tools/check-replay.sh "$RATTLE" model
+bash tools/check-replay.sh "$RATTLE" reference
+# Only after the upstream x86-64 Linux bootstrap, with Bazelisk as bazel:
+bash tools/check-replay.sh "$RATTLE" proof
+```
+
+- `model` checks the [AnTT specification](../crates/adapter-runtime/replay/specs/Lib.antt)
+  in a fresh cache with both kernels and native natural-number arithmetic.
+  `trace_policy` covers any finite retry trace. `publication` requires a valid
+  end and exactly one terminal in last position. `capacity` relates the byte
+  check to mathematical addition. `strict_priority` and `transitive` characterize
+  the ordering. These statements assume the Rust inputs are classified correctly.
+- `reference` builds and runs the [Rattle test](../crates/adapter-runtime/replay/check/main.rt)
+  with Anthropic's stage-zero compiler and GNU tools, using `qemu-x86_64-static`
+  on ARM. This is an execution check, **not** a proof of the implementation.
+- `proof` requests a full Bazel verdict for the Rattle library against its
+  contracts. [Bootstrapping](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source)
+  requires x86-64 Linux with AVX2 and 32 GiB. Neither this verdict nor the
+  model proves the Rust compiler, HTTP parsing, event classification or the
+  rest of the adapter. Keep testing those through the native client fixtures.
+
 ## Before a stable release
 
 Complete the native and live-client checks in [release readiness](release-readiness.md).

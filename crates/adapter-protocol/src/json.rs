@@ -2,7 +2,7 @@ use std::fmt;
 use std::io::{self, Write};
 
 use serde::de::{MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
@@ -82,42 +82,49 @@ impl<'de> Deserialize<'de> for RawObject<'de> {
     }
 }
 
+// Only an unescaped quote ends a string. Skip entire text runs (including
+// large base64 and tool results); serde_json still validates escapes and UTF-8.
+fn string_end(bytes: &[u8], mut from: usize) -> Result<usize> {
+    while let Some(offset) = bytes
+        .get(from..)
+        .and_then(|rest| memchr::memchr2(b'"', b'\\', rest))
+    {
+        let at = from + offset;
+        if bytes[at] == b'"' {
+            return Ok(at);
+        }
+        from = at + 2;
+    }
+    Err(AdapterError::invalid(
+        "The body must contain valid UTF-8 JSON.",
+    ))
+}
+
+fn private_key(bytes: &[u8], start: usize, end: usize) -> bool {
+    if !matches!(bytes[start + 1], b'$' | b'\\')
+        || bytes[end + 1..].iter().find(|b| !b.is_ascii_whitespace()) != Some(&b':')
+    {
+        return false;
+    }
+    let key = &bytes[start..=end];
+    if key.contains(&b'\\') {
+        serde_json::from_slice::<String>(key)
+            .is_ok_and(|key| key.starts_with("$serde_json::private::"))
+    } else {
+        key.starts_with(b"\"$serde_json::private::")
+    }
+}
+
 fn check_tokens(bytes: &[u8]) -> Result<bool> {
     let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
     let mut position = 0usize;
-    let mut string_start = 0usize;
     let mut private_keys = false;
     while position < bytes.len() {
-        let byte = bytes[position];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-                let next = bytes[position + 1..]
-                    .iter()
-                    .find(|byte| !matches!(**byte, b' ' | b'\t' | b'\r' | b'\n'));
-                if next == Some(&b':') {
-                    let key = &bytes[string_start..=position];
-                    private_keys |= if key.contains(&b'\\') {
-                        serde_json::from_slice::<String>(key)
-                            .is_ok_and(|key| key.starts_with("$serde_json::private::"))
-                    } else {
-                        key.starts_with(b"\"$serde_json::private::")
-                    };
-                }
-            }
-            position += 1;
-            continue;
-        }
-        match byte {
+        match bytes[position] {
             b'"' => {
-                in_string = true;
-                string_start = position;
+                let start = position;
+                position = string_end(bytes, start + 1)?;
+                private_keys = private_keys || private_key(bytes, start, position);
             }
             b'{' | b'[' => {
                 depth += 1;
@@ -173,16 +180,57 @@ pub(crate) fn validate_value(value: &Value) -> Result<()> {
                     visit(value, depth + 1)?;
                 }
             }
-            Value::Number(number) if number.to_string().len() > MAX_NUMBER_BYTES => {
-                return Err(AdapterError::invalid(
-                    "JSON exceeds the numeric literal limit.",
-                ));
+            Value::Number(number) => {
+                let literal = number.as_str();
+                if literal.len() > MAX_NUMBER_BYTES {
+                    return Err(AdapterError::invalid(
+                        "JSON exceeds the numeric literal limit.",
+                    ));
+                }
+                // Values can also be constructed by library callers, not just decode().
+                if literal.parse::<serde_json::Number>().is_err() {
+                    return Err(AdapterError::invalid("Invalid JSON number."));
+                }
             }
             _ => {}
         }
         Ok(())
     }
     visit(value, 0)
+}
+
+/// Bound transformed requests as they are written, including local replay expansion.
+pub fn encode(value: &Value, limit: usize) -> Result<Vec<u8>> {
+    validate_value(value)?;
+    let mut bytes = Vec::new();
+    write_bounded(&mut bytes, value, limit)?.ok_or_else(|| {
+        AdapterError::new(
+            413,
+            "request_too_large",
+            "The expanded request exceeds the byte limit.",
+        )
+    })?;
+    Ok(bytes)
+}
+
+/// Exact compact JSON size without allocating a serialized copy. `None` means over budget.
+pub fn encoded_len(value: &impl Serialize, limit: usize) -> Result<Option<usize>> {
+    write_bounded(io::sink(), value, limit)
+}
+
+fn write_bounded(
+    writer: impl Write,
+    value: &impl Serialize,
+    limit: usize,
+) -> Result<Option<usize>> {
+    let mut output = ByteLimit::new(writer, limit);
+    match serde_json::to_writer(&mut output, value) {
+        Ok(()) => Ok(Some(output.len())),
+        Err(_) if output.exceeded => Ok(None),
+        Err(_) => Err(AdapterError::invalid(
+            "The value cannot be serialized as JSON.",
+        )),
+    }
 }
 
 pub(crate) fn nonnegative_integer(value: &Value) -> Option<u64> {
@@ -195,6 +243,7 @@ pub(crate) struct ByteLimit<W> {
     inner: W,
     limit: usize,
     written: usize,
+    exceeded: bool,
 }
 
 impl<W> ByteLimit<W> {
@@ -203,6 +252,7 @@ impl<W> ByteLimit<W> {
             inner,
             limit,
             written: 0,
+            exceeded: false,
         }
     }
 
@@ -214,6 +264,7 @@ impl<W> ByteLimit<W> {
 impl<W: Write> Write for ByteLimit<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > self.limit.saturating_sub(self.written) {
+            self.exceeded = true;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "The encoded body exceeds the byte limit.",

@@ -1,0 +1,28 @@
+//! Total contracts for the decisions compiled into the Rust runtime.
+#![total]
+
+pub trait ReplayPolicy {
+    fn advance(credit: usize, bytes: usize, output: bool) -> usize
+        ensures { result ≡ specs.advance credit bytes output };
+
+    fn permits(credit: usize, status: u16) -> bool
+        ensures { result ≡ specs.permits credit status };
+
+    fn delivery(pending: bool, terminal: bool) -> Delivery
+        ensures {
+            elim result [
+                types.gate-Forward ↦ specs.delivery pending terminal ≡ specs.forward
+              | types.gate-Hold ↦ specs.delivery pending terminal ≡ specs.hold
+              | types.gate-Reject ↦ specs.delivery pending terminal ≡ specs.reject
+            ]
+        };
+
+    fn fits(used: usize, incoming: usize, limit: usize) -> bool
+        ensures { result ≡ specs.fits used incoming limit };
+
+    fn preferred(rank: usize, mai: bool, best_rank: usize, best_mai: bool) -> bool
+        ensures { result ≡ specs.preferred rank mai best_rank best_mai };
+}
+
+mod gate;
+pub use gate::{Delivery, Gate};

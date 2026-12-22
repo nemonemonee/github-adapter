@@ -1,0 +1,44 @@
+//! Pure decisions shared by Rust and Rattle. No transport, allocation or storage.
+use super::ReplayPolicy;
+
+pub struct Gate;
+
+/// Verdict for a validated, visible frame. Only EOF may release a held terminal.
+#[derive(Clone, Copy)]
+pub enum Delivery {
+    Forward,
+    Hold,
+    Reject,
+}
+
+impl ReplayPolicy for Gate {
+    fn advance(credit: usize, bytes: usize, output: bool) -> usize {
+        if output {
+            0
+        } else {
+            credit.saturating_sub(bytes)
+        }
+    }
+
+    fn permits(credit: usize, status: u16) -> bool {
+        credit != 0 && (status == 400 || status == 422 || status == 500 || status == 502)
+    }
+
+    fn delivery(pending: bool, terminal: bool) -> Delivery {
+        if pending {
+            Delivery::Reject
+        } else if terminal {
+            Delivery::Hold
+        } else {
+            Delivery::Forward
+        }
+    }
+
+    fn fits(used: usize, incoming: usize, limit: usize) -> bool {
+        used <= limit && incoming <= limit - used
+    }
+
+    fn preferred(rank: usize, mai: bool, best_rank: usize, best_mai: bool) -> bool {
+        rank < best_rank || (rank == best_rank && mai && !best_mai)
+    }
+}

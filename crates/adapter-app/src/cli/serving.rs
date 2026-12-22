@@ -1,10 +1,11 @@
 //! Foreground listener ownership, startup ordering, and bounded server shutdown.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
-use adapter_protocol::{AdapterError, Result};
+use adapter_protocol::{AdapterError, Result, Value};
 use adapter_runtime::context::RequestContext;
-use adapter_runtime::selection::Provider;
+use adapter_runtime::selection::{self, AccountScope, Provider};
 use adapter_runtime::server::ServerOptions;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -12,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::clients::prepare_frontend;
 use super::discovery::{catalog_models, provider_name, select_backend};
-use super::options::{Options, ProviderMode};
+use super::options::{Command, Options, ProviderMode};
 use super::readiness::{
     HEALTH_BYTES, MODEL_BYTES, READINESS_TIMEOUT, endpoint, local_error, local_json,
     matching_health,
@@ -92,6 +93,88 @@ impl Running {
     }
 }
 
+/// Check the *owned* HTTP listener, not just the discovery result. Only a
+/// verified Freehand listener produces a machine-readable connection.
+enum Readiness {
+    Health,
+    Launch(Option<String>),
+    Freehand(String),
+}
+
+impl Readiness {
+    async fn verify(
+        &self,
+        address: SocketAddr,
+        scope: &AccountScope,
+        context: &RequestContext,
+    ) -> Result<Option<String>> {
+        let health = local_json(address, "/health", HEALTH_BYTES, context).await?;
+        if matches!(self, Self::Freehand(_)) && health["profile"] != "freehand" {
+            return Err(AdapterError::upstream(
+                "The local listener does not have the Freehand profile.",
+            ));
+        }
+        matching_health(health, scope)?;
+        let expected = match self {
+            Self::Health => return Ok(None),
+            Self::Launch(id) => id.as_deref(),
+            Self::Freehand(id) => Some(id.as_str()),
+        };
+        let catalog = local_json(address, "/v1/models", MODEL_BYTES, context).await?;
+        let models = catalog_models(&catalog, scope)?;
+        if expected.is_some_and(|id| !models.iter().any(|model| model["slug"] == id)) {
+            return Err(AdapterError::upstream(
+                "The local adapter no longer advertises the selected model. No fallback or app launch was attempted.",
+            ));
+        }
+        match self {
+            Self::Freehand(id) => freehand_settings(&endpoint(address), id, models).map(Some),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// Freehand treats a top-level context window as a default for *all* models.
+/// Scope limits and effort to the model so switching cannot inherit a larger budget.
+fn freehand_settings(endpoint: &str, selected: &str, models: &[Value]) -> Result<String> {
+    let mut options = serde_json::Map::with_capacity(models.len());
+    for model in models {
+        let id = model["slug"]
+            .as_str()
+            .ok_or_else(|| AdapterError::upstream("Missing Freehand model ID."))?;
+        let effort = model["default_reasoning_level"]
+            .as_str()
+            .filter(|effort| {
+                model["supported_reasoning_levels"]
+                    .as_array()
+                    .is_some_and(|levels| levels.iter().any(|level| level["effort"] == *effort))
+            })
+            .ok_or_else(|| {
+                AdapterError::upstream("Freehand needs an advertised reasoning effort.")
+            })?;
+        options.insert(
+            id.into(),
+            serde_json::json!({
+                "reasoning_effort": effort,
+                "context_window": model["context_window"],
+            }),
+        );
+    }
+    let defaults = options
+        .get(selected)
+        .ok_or_else(|| AdapterError::upstream("Missing Freehand model settings."))?;
+    Ok(serde_json::json!({
+        "provider": "openai-responses",
+        "api_base": format!("{endpoint}/v1"),
+        "auth": "none",
+        "api_key_env": null,
+        "model": selected,
+        "reasoning_effort": defaults["reasoning_effort"],
+        "model_options": options,
+    })
+    .to_string())
+}
+
 pub(super) async fn serve_command<S: Services>(
     services: &S,
     mut options: Options,
@@ -134,8 +217,20 @@ pub(super) async fn serve_command<S: Services>(
     } else {
         None
     };
-    let expected_model =
-        prepare_frontend(services, &options, &selected, &endpoint(address)).await?;
+    let readiness = if options.command == Command::Freehand {
+        let route = selection::select(std::slice::from_ref(&selected.ready.available), &options.preferred_models)
+            .map_err(|error| if error.code == "no_preferred_model" {
+                AdapterError::new(503, "no_preferred_model", "No preferred Freehand model is available. Use --preferred-model with a native GitHub Responses model supporting tools and reasoning. No fallback was attempted.")
+            } else { error })?;
+        Readiness::Freehand(route.model)
+    } else {
+        let expected = prepare_frontend(services, &options, &selected, &endpoint(address)).await?;
+        if app.is_some() {
+            Readiness::Launch(expected)
+        } else {
+            Readiness::Health
+        }
+    };
     if cancellation.is_cancelled() {
         return Err(cancelled());
     }
@@ -153,14 +248,12 @@ pub(super) async fn serve_command<S: Services>(
     };
     let startup = async {
         let context = RequestContext::with_cancellation(READINESS_TIMEOUT, cancellation.child_token())?;
-        let health = local_json(address, "/health", HEALTH_BYTES, &context).await?;
-        matching_health(health, &selected.ready.available.scope)?;
-        if app.is_some() {
-            let catalog = local_json(address, "/v1/models", MODEL_BYTES, &context).await?;
-            let models = catalog_models(&catalog, &selected.ready.available.scope)?;
-            if expected_model.as_ref().is_some_and(|id| !models.iter().any(|model| model["slug"].as_str() == Some(id))) {
-                return Err(AdapterError::upstream("The local adapter no longer advertises the selected model. No fallback or app launch was attempted."));
+        if let Some(settings) = readiness.verify(address, &selected.ready.available.scope, &context).await? {
+            if services.redact(&selected.ready.backend, &settings) != settings {
+                return Err(AdapterError::upstream("Cannot safely print this Freehand connection."));
             }
+            context.check()?;
+            services.output(Output::Standard, &settings)?;
         }
         services.output(Output::Diagnostic, &services.redact(&selected.ready.backend, &format!(
             "Serving {} via {} in the foreground. Ctrl+C stops this owned server. No tray or instance reuse is active.",

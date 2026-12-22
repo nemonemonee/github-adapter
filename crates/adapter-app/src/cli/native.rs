@@ -174,7 +174,9 @@ impl Services for NativeServices {
     ) -> BoxFuture<'_, Result<Self::Connected>> {
         Box::pin(async move {
             let secrets = match &config {
-                BackendConfig::Github { credential } => vec![credential.token().to_owned()],
+                BackendConfig::Github { credential } | BackendConfig::Freehand { credential } => {
+                    vec![credential.token().to_owned()]
+                }
                 BackendConfig::Mai { .. } => Vec::new(),
             };
             let references = secrets.iter().map(String::as_str).collect::<Vec<_>>();

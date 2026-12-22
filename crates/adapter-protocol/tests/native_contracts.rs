@@ -1236,3 +1236,26 @@ fn ten_thousand_generated_chunk_splits_and_identity_interleavings() {
         assert_eq!(terminal["response"]["output"][2]["call_id"], "call-two");
     }
 }
+
+#[test]
+fn transformed_json_limits_count_wire_bytes_not_text_characters() {
+    let source =
+        br#"{"\u0024serde_json::private::Number":"123","text":"\u96ea\n\"\\","literal":1e400}"#;
+    let value = json::decode(source, source.len()).unwrap();
+    assert_eq!(value["$serde_json::private::Number"], "123");
+    let wire = serde_json::to_vec(&value).unwrap();
+    let exact = wire.len();
+    assert_eq!(json::encoded_len(&value, exact).unwrap(), Some(exact));
+    assert_eq!(json::encode(&value, exact).unwrap(), wire);
+    assert_eq!(json::encoded_len(&value, exact - 1).unwrap(), None);
+    assert_status(json::encode(&value, exact - 1), 413);
+
+    let mut nested = Value::Null;
+    for _ in 0..MAX_JSON_DEPTH {
+        nested = Value::Array(vec![nested]);
+    }
+    assert!(json::encode(&nested, 1024).is_ok());
+    assert_status(json::encode(&Value::Array(vec![nested]), 1024), 400);
+    let huge: Value = serde_json::from_str(&"9".repeat(MAX_NUMBER_BYTES + 1)).unwrap();
+    assert_status(json::encode(&huge, usize::MAX), 400);
+}

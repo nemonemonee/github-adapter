@@ -1,3 +1,4 @@
+use super::Profile;
 use crate::selection::Capability;
 use crate::transport;
 use adapter_protocol::{AdapterError, Result, Value};
@@ -35,6 +36,10 @@ impl Model {
     }
     pub fn supports_tools(&self) -> bool {
         matches!(self.tools, Capability::Supported(()))
+    }
+
+    pub fn supports_parallel(&self) -> bool {
+        matches!(self.parallel, Capability::Supported(()))
     }
 
     pub fn validate_effort(&self, effort: &Value) -> Result<()> {
@@ -288,14 +293,50 @@ fn codex(model: &Model, priority: usize, fast: bool) -> Value {
         "context_window": model.context, "max_context_window": model.context,
         "effective_context_window_percent": percent,
         "auto_compact_token_limit": compact_limit,
-        "supports_parallel_tool_calls": matches!(model.parallel, Capability::Supported(())),
+        "supports_parallel_tool_calls": model.supports_parallel(),
         "experimental_supported_tools": [],
         "input_modalities": if matches!(model.vision, Capability::Supported(())) { json!(["text", "image"]) } else { json!(["text"]) },
         "prefer_websockets": false,
     })
 }
 
-pub(super) fn github(payload: Value, account: &str) -> Result<Catalog> {
+// Match the personal-only Freehand bridge on both catalog shapes and on
+// dispatch. An alias hidden in the picker must not be routable by ID.
+fn freehand(model: &mut Model) -> Option<Value> {
+    if !model.native() || !model.supports_tools() {
+        return None;
+    }
+    let id = model.id.trim().to_ascii_lowercase();
+    let name = model.name.trim_start().to_ascii_lowercase();
+    if id == "codex-auto-review"
+        || id.starts_with("mai-")
+        || name.starts_with("mai ")
+        || name.starts_with("mai-")
+    {
+        return None;
+    }
+    let Capability::Supported(levels) = &mut model.reasoning else {
+        return None;
+    };
+    // Normalize the capability once. The picker, the default, and request
+    // validation must agree even if GitHub adds new effort names.
+    const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+    levels.retain(|level| EFFORTS.contains(&level.as_str()));
+    levels.sort_unstable_by_key(|level| EFFORTS.iter().position(|known| level == known));
+    let effort = levels.last()?;
+    Some(json!({
+        "slug": model.id,
+        "display_name": format!("{} (Personal GitHub)", model.name),
+        "visibility": "list",
+        "context_window": model.context,
+        "default_reasoning_level": effort,
+        "supported_reasoning_levels": levels.iter().map(|e| json!({"effort":e})).collect::<Vec<_>>(),
+        "supports_parallel_tool_calls": model.supports_parallel(),
+        "input_modalities": if matches!(model.vision, Capability::Supported(())) { json!(["text", "image"]) } else { json!(["text"]) },
+    }))
+}
+
+pub(super) fn github(profile: Profile, payload: Value, account: &str) -> Result<Catalog> {
     let records = match &payload {
         Value::Array(records) => records,
         Value::Object(fields) => fields
@@ -327,14 +368,42 @@ pub(super) fn github(payload: Value, account: &str) -> Result<Catalog> {
             "The selected GitHub account advertises no enabled compatible models. Check Copilot access and model policies; no other account was used.",
         ));
     }
-    let value = json!({
-        "models": models.iter().enumerate().map(|(index, model)| codex(model, index, fast_variant(&models, model).is_some())).collect::<Vec<_>>(),
+    let mut listed = Vec::with_capacity(models.len());
+    match profile {
+        Profile::Standard => {
+            listed.extend(
+                models.iter().enumerate().map(|(index, model)| {
+                    codex(model, index, fast_variant(&models, model).is_some())
+                }),
+            );
+        }
+        Profile::Freehand => {
+            // Use the same allowlist for the picker and inference, also on refresh.
+            models.retain_mut(|model| {
+                if let Some(entry) = freehand(model) {
+                    listed.push(entry);
+                    true
+                } else {
+                    false
+                }
+            });
+            if models.is_empty() {
+                return Err(AdapterError::new(
+                    403,
+                    "no_compatible_models",
+                    "Freehand needs a GitHub model advertising native Responses, tools and a supported reasoning level.",
+                ));
+            }
+        }
+    }
+    let mut value = json!({
         "object": "list",
         "data": models.iter().map(|model| json!({
             "id": model.id, "object": "model", "created": 0, "owned_by": model.vendor, "display_name": model.name,
         })).collect::<Vec<_>>(),
         "provider": "github", "account": account,
     });
+    value["models"] = Value::Array(listed);
     Ok(Catalog { models, value })
 }
 

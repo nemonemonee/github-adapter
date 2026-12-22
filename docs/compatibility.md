@@ -1,7 +1,7 @@
 # Compatibility
 
-GitHub Adapter provides a local compatibility endpoint for Codex Desktop, Codex
-CLI and supported Claude Code requests. Copilot model access and capabilities
+GitHub Adapter provides a local compatibility endpoint for Freehand, Codex Desktop,
+Codex CLI and supported Claude Code requests. Copilot model access and capabilities
 come from the selected account's live catalog.
 
 | API | Support |
@@ -17,12 +17,47 @@ come from the selected account's live catalog.
 | Fast | Exact eligible upstream `MODEL-fast` variant for priority requests |
 | WebSocket Responses | Unsupported; HTTP upgrade requests return 426 |
 
+## Freehand
+
+The [foreground Freehand profile](usage.md#connect-freehand) uses personal GitHub
+only. The picker and inference share one filtered set of models and reasoning
+levels, including after catalog refresh. A model must
+advertise native Responses, tool calls and a shared reasoning level. There is no
+Chat translation fallback. Requests for parallel calls are downgraded to serial
+when parallel support is not advertised. Context and effort settings belong to
+each model, so switching models does not reuse the first model's window.
+
+Freehand owns the transcript. Omitted `store` means `false`; `store: true` and
+`previous_response_id` are rejected. Replay input items, including tool results,
+with the same call IDs. This is a local history policy, not an upstream retention
+setting.
+
+Freehand 0.1.6 treats **any** `response.output_item.done` list as the whole
+answer, even if an item is missing or duplicated. This profile validates those
+snapshots without forwarding them. Text and argument deltas still stream. The
+terminal response supplies the ordered output, including encrypted reasoning
+from a matching snapshot if absent at completion. Standard clients continue to
+receive item events.
+
 ## History
 
-Personal-mode history expires after 30 minutes and is bounded to 128 records and
-a 32 MiB serialized-JSON budget. It is held in memory and lost on restart.
-`store: false` disables local retention. It does not change upstream retention.
-`previous_response_id` continuation requires compatible account, model and route.
+Text and tool deltas stream before completion. For both Responses and Chat, the
+adapter waits for the upstream HTTP body and any decompression trailer to finish
+before releasing the terminal. A duplicate terminal, data after the terminal,
+or a truncated body fails the request even across network chunk boundaries.
+An explicit `response.incomplete` with a valid body and no error is a real
+terminal, not a broken connection.
+
+In standard personal mode, a streamed response becomes resumable when the adapter
+produces its validated terminal frame, not when it receives `response.created`.
+This does not guarantee that the client has read the frame. History lives in
+memory for up to 30 minutes, 128 records and 32 MiB of serialized JSON. It is
+lost on restart. A new entry that cannot fit by itself returns `store: false`
+without evicting neighbors. Reusing an ID for different content is an error.
+
+`store: false` disables local retention, not upstream retention. A continuation
+via `previous_response_id` requires the same account, model and protocol route.
+A rejected scope, route or model does not refresh the entry's recency.
 
 ## Backpressure
 
