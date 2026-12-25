@@ -941,15 +941,5 @@ fn upstream_failure(value: &Value) -> AdapterError {
         .get("response")
         .filter(|response| response.is_object())
         .unwrap_or(value);
-    let message = if let Some(error) = failure.get("error").filter(|error| error.is_object()) {
-        error.get("message")
-    } else {
-        failure.get("message")
-    };
-    AdapterError::upstream(
-        message
-            .and_then(Value::as_str)
-            .filter(|message| !message.is_empty())
-            .unwrap_or("The Copilot response failed."),
-    )
+    AdapterError::upstream("The Copilot response failed.").described_by(failure)
 }

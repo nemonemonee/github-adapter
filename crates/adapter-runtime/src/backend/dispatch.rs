@@ -5,7 +5,7 @@ use super::{Backend, Binding, Prepared};
 use crate::context::RequestContext;
 use crate::rate_limit::{self, Limit};
 use crate::transport;
-use adapter_protocol::{AdapterError, Result};
+use adapter_protocol::{AdapterError, Result, Value};
 use reqwest::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{RequestBuilder, Response};
 
@@ -155,7 +155,7 @@ impl Backend {
                 context.check()?;
                 return Err(upstream_error(status));
             }
-            let mut error;
+            let error;
             let payload = if status == 429 {
                 error = rate_limit::upstream(
                     response.headers(),
@@ -175,13 +175,21 @@ impl Backend {
                 details
             } else {
                 error = upstream_error(status);
-                transport::read_json(
+                match transport::read_json(
                     response,
                     context,
                     transport::AUTH_BYTES,
                     "Selected upstream",
                 )
-                .await?
+                .await
+                {
+                    Ok(details) => details,
+                    // An unreadable body must not hide what the status says.
+                    Err(_) => {
+                        context.check()?;
+                        Value::Null
+                    }
+                }
             };
             if let Operation::Inference(prepared) = operation
                 && prepared.native
@@ -194,8 +202,7 @@ impl Backend {
                     &redaction,
                 );
             }
-            error.message = transport::message(&payload, &error.message);
-            Err(error)
+            Err(error.described_by(&payload))
         }
         .await;
         result.map_err(|error| redaction.error(error))

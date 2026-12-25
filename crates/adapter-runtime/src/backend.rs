@@ -550,10 +550,9 @@ impl Backend {
                     &value,
                     &prepared.binding.redaction(),
                 );
-                return Err(AdapterError::upstream(transport::message(
-                    &value,
-                    "The native response failed.",
-                )));
+                return Err(
+                    AdapterError::upstream("The native response failed.").described_by(&value)
+                );
             }
             prepared.trace.observe_json(&value);
             let compacting = prepared.kind == RequestKind::Compaction;

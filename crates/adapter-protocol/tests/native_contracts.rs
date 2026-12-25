@@ -931,6 +931,48 @@ fn native_failures_take_precedence_over_invalid_response_identifiers() {
 }
 
 #[test]
+fn an_upstream_failure_keeps_its_code_if_that_is_a_plain_name() {
+    let failed = |error: Value| json!({"type": "response.failed", "response": {"error": error}});
+    for (failure, code) in [
+        (
+            failed(json!({"code": "context_length_exceeded", "message": "refused"})),
+            "context_length_exceeded",
+        ),
+        (
+            failed(json!({"code": "model_max_prompt_tokens_exceeded", "message": "refused"})),
+            "context_length_exceeded",
+        ),
+        (
+            json!({"type": "error", "code": "server_is_overloaded", "message": "refused"}),
+            "server_is_overloaded",
+        ),
+        (failed(json!({"message": "refused"})), "upstream_error"),
+        (
+            failed(json!({"code": 7, "message": "refused"})),
+            "upstream_error",
+        ),
+        (
+            failed(json!({"code": "", "message": "refused"})),
+            "upstream_error",
+        ),
+        (
+            failed(json!({"code": "not a name\n", "message": "refused"})),
+            "upstream_error",
+        ),
+        (
+            failed(json!({"code": "x".repeat(129), "message": "refused"})),
+            "upstream_error",
+        ),
+    ] {
+        let error = assert_status(NativeStream::new().push(event(failure)), 502);
+        assert_eq!(
+            (error.code.as_str(), error.message.as_str()),
+            (code, "refused")
+        );
+    }
+}
+
+#[test]
 fn native_default_and_custom_budgets_cover_input_output_and_indexes() {
     let limits = StreamLimits {
         max_items: 1,

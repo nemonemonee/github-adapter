@@ -193,6 +193,19 @@ async fn upstream_request(mut stream: TcpStream, state: Arc<FixtureState>) {
                 }
                 return;
             }
+            if request["input"] == "refused-stream" {
+                let events = [
+                    json!({"type": "response.created", "sequence_number": 0, "response": {"id": "refused", "status": "in_progress", "output": []}}),
+                    json!({"type": "response.failed", "sequence_number": 1, "response": {"id": "refused", "status": "failed", "output": [],
+                        "error": {"code": "model_max_prompt_tokens_exceeded", "message": "The prompt is too long."}}}),
+                ];
+                let bytes = events
+                    .iter()
+                    .map(|event| format!("data: {event}\n\n"))
+                    .collect::<String>();
+                send(&mut stream, bytes.as_bytes(), "text/event-stream").await;
+                return;
+            }
             let item = json!({"id": format!("item-{count}"), "type": "message", "role": "assistant", "status": "completed",
                 "content": [{"type": "output_text", "text": "fixture answer", "annotations": []}]});
             let resource = json!({"id": format!("response-{count}"), "object": "response", "model": "fixture-model",
@@ -294,6 +307,32 @@ async fn native_http_json_sse_history_and_credentials_keep_the_same_contract() {
             .upstream
             .received_client_credential
             .load(Ordering::SeqCst)
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn a_refused_responses_stream_ends_with_the_upstream_code_and_message() {
+    let fixture = Fixture::new(ServerOptions::default()).await;
+    let response = fixture
+        .client
+        .post(format!("{}/v1/responses", fixture.endpoint))
+        .json(&json!({"model": "fixture-model", "input": "refused-stream", "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body = response.text().await.unwrap();
+    let events = body.trim_end().split("\n\n").collect::<Vec<_>>();
+    assert_eq!(events.len(), 1, "{body}");
+    let (kind, data) = events[0].split_once("\ndata: ").unwrap();
+    assert_eq!(kind, "event: response.failed");
+    assert_eq!(
+        serde_json::from_str::<Value>(data).unwrap(),
+        json!({"type": "response.failed", "sequence_number": 0, "response": {
+            "id": null, "object": "response", "status": "failed", "output": [],
+            "error": {"code": "context_length_exceeded", "message": "The prompt is too long."},
+        }})
     );
     fixture.stop().await;
 }

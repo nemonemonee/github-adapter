@@ -284,10 +284,7 @@ impl DirectChat {
                 AdapterError::upstream("The upstream returned an invalid Chat chunk.")
             })?;
         if event.kind == "error" || data.get("error").is_some_and(|error| !error.is_null()) {
-            return Err(AdapterError::upstream(transport::message(
-                data,
-                "The Chat stream failed.",
-            )));
+            return Err(AdapterError::upstream("The Chat stream failed.").described_by(data));
         }
         if data
             .get("object")
@@ -379,10 +376,7 @@ fn validate_direct_usage(usage: Option<&Value>) -> Result<()> {
 
 pub(super) fn validate_chat_completion(value: &Value) -> Result<()> {
     if value.get("error").is_some_and(|error| !error.is_null()) {
-        return Err(AdapterError::upstream(transport::message(
-            value,
-            "The Chat completion failed.",
-        )));
+        return Err(AdapterError::upstream("The Chat completion failed.").described_by(value));
     }
     if value
         .get("object")

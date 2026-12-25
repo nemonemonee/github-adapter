@@ -61,6 +61,17 @@ without evicting neighbors. Reusing an ID for different content is an error.
 via `previous_response_id` requires the same account, model and protocol route.
 A rejected scope, route or model does not refresh the entry's recency.
 
+## Failures
+
+A request that the upstream refuses gets an HTTP error. Once the upstream has
+accepted a Responses stream, any failure ends it with one `response.failed`,
+even before the first event: Codex repeats an HTTP 502 far more often. A
+Chat stream ends with one `error` event. Each failure carries the upstream's own
+code and message where it sent them. Codex and Freehand use the code to tell a
+full context or a spent quota, which another try cannot fix, from a dropped
+connection. They know a full context only as `context_length_exceeded`, so
+Copilot's `model_max_prompt_tokens_exceeded` becomes that.
+
 ## Backpressure
 
 By default, eight requests can run at once, including streams until they close.

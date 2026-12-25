@@ -109,11 +109,9 @@ impl Backend {
         let response = transport::send(request, &ctx, "MAI response history").await?;
         let status = response.status().as_u16();
         if status == 429 {
-            let mut error =
-                rate_limit::upstream(response.headers(), "MAI response retrieval failed.");
+            let error = rate_limit::upstream(response.headers(), "MAI response retrieval failed.");
             let payload = rate_limit::details(response, &ctx).await?;
-            error.message = transport::message(&payload, &error.message);
-            return Err(error);
+            return Err(error.described_by(&payload));
         }
         let value = transport::read_json(
             response,
@@ -126,8 +124,9 @@ impl Backend {
             return Err(AdapterError::new(
                 transport::error_status(status),
                 "upstream_error",
-                transport::message(&value, "MAI response retrieval failed."),
-            ));
+                "MAI response retrieval failed.",
+            )
+            .described_by(&value));
         }
         if value["id"] != id || (delete && value["deleted"] != true) {
             return Err(AdapterError::upstream(

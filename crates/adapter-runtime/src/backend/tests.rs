@@ -1224,6 +1224,45 @@ async fn malformed_rate_limit_bodies_keep_hints_and_valid_details_are_redacted()
 }
 
 #[tokio::test]
+async fn an_http_failure_without_json_still_reports_its_status() {
+    let (_fixture, backend) = github(vec![model("m", true)], |_, _| {
+        Reply::raw(503, "text/html", b"<p>Service unavailable</p>".to_vec())
+    })
+    .await;
+    let error = backend
+        .complete_responses(json!({"model":"m","input":"x"}), context())
+        .await
+        .unwrap_err();
+    assert_eq!((error.status, error.code.as_str()), (503, "upstream_error"));
+    assert_eq!(error.message, "The selected upstream returned HTTP 503.");
+    let failures = &backend.health()["response_failures"];
+    assert_eq!(failures.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_http_refusal_keeps_the_upstream_code_and_redacts_it() {
+    for (code, expected) in [
+        ("model_not_supported", "model_not_supported"),
+        (
+            "model_max_prompt_tokens_exceeded",
+            "context_length_exceeded",
+        ),
+        ("fixture-oauth", "[redacted]"),
+    ] {
+        let (_fixture, backend) = github(vec![model("m", true)], move |_, _| {
+            Reply::json(json!({"error":{"code":code,"message":"Too long."}})).status(400)
+        })
+        .await;
+        let error = backend
+            .complete_responses(json!({"model":"m","input":"x"}), context())
+            .await
+            .unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (400, expected));
+        assert_eq!(error.message, "Too long.");
+    }
+}
+
+#[tokio::test]
 async fn one_models_rate_limit_leaves_other_models_and_the_model_list_available() {
     for code in [
         "user_model_rate_limited",

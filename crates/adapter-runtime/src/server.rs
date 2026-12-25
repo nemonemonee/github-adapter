@@ -227,7 +227,7 @@ fn error_response(error: AdapterError, anthropic: bool) -> Response {
     let mut payload = if status == StatusCode::TOO_MANY_REQUESTS {
         json!({"error": {"type": "rate_limit_error", "code": error.code, "message": error.message}})
     } else {
-        json!({"error": {"type": error.code, "message": error.message}})
+        json!({"error": {"type": error.code, "code": error.code, "message": error.message}})
     };
     if anthropic {
         payload["type"] = json!("error");
@@ -511,8 +511,12 @@ async fn dispatch(State(state): State<ServerState>, request: Request<Body>) -> R
                 })
                 .await
             {
-                Ok(event) => event,
-                Err(error) => return error_response(error, anthropic),
+                // The upstream accepted this request. Codex repeats an HTTP error
+                // far more often than a failed response, whatever the reason.
+                Err(error) if endpoint != Endpoint::Responses => {
+                    return error_response(error, anthropic);
+                }
+                first => first,
             };
             (
                 [
@@ -522,6 +526,8 @@ async fn dispatch(State(state): State<ServerState>, request: Request<Body>) -> R
                 Body::from_stream(OutgoingEvents {
                     inner: stream,
                     first: Some(first),
+                    responses: endpoint == Endpoint::Responses,
+                    response: Value::Null,
                     sequence: None,
                     finished: false,
                     guard: Some(guard),
@@ -585,11 +591,52 @@ async fn inference(
 
 struct OutgoingEvents {
     inner: FrameStream,
-    first: Option<Frame>,
+    first: Option<Result<Frame>>,
+    responses: bool,
+    response: Value,
     sequence: Option<u64>,
     finished: bool,
     guard: Option<CancelOnDrop>,
     _permit: OwnedSemaphorePermit,
+}
+
+impl OutgoingEvents {
+    /// Remember only what a failure report has to repeat.
+    fn observe(&mut self, frame: &Frame) {
+        let Some(data) = &frame.event.data else {
+            return;
+        };
+        if let Some(sequence) = data.get("sequence_number").and_then(Value::as_u64) {
+            self.sequence = Some(sequence);
+        }
+        if self.response.is_null() {
+            self.response = data["response"]["id"].clone();
+        }
+    }
+
+    fn failure(&self, error: &AdapterError) -> Bytes {
+        let mut data = if self.responses {
+            // Codex ignores a bare error event: it hides the reason and sends the
+            // whole turn again, even when the code says that this cannot help.
+            json!({"type": "response.failed", "response": {
+                "id": self.response, "object": "response", "status": "failed", "output": [],
+                "error": {"code": error.code, "message": error.message},
+            }})
+        } else {
+            json!({
+                "type": "error", "code": error.code, "message": error.message,
+                "error": {"type": "api_error", "message": error.message},
+            })
+        };
+        let next = self.sequence.map_or(Some(0), |last| last.checked_add(1));
+        if let Some(sequence) = next {
+            data["sequence_number"] = json!(sequence);
+        } else {
+            tracing::error!("Cannot represent the next SSE error sequence number");
+        }
+        let kind = data["type"].as_str().unwrap_or("error");
+        Bytes::from(format!("event: {kind}\ndata: {data}\n\n"))
+    }
 }
 
 impl Stream for OutgoingEvents {
@@ -600,7 +647,7 @@ impl Stream for OutgoingEvents {
             return Poll::Ready(None);
         }
         let event = if let Some(first) = self.first.take() {
-            Ok(first)
+            first
         } else {
             match self.inner.as_mut().poll_next(cx) {
                 Poll::Ready(Some(event)) => event,
@@ -614,15 +661,7 @@ impl Stream for OutgoingEvents {
         };
         match event {
             Ok(frame) => {
-                if let Some(sequence) = frame
-                    .event
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("sequence_number"))
-                    .and_then(Value::as_u64)
-                {
-                    self.sequence = Some(sequence);
-                }
+                self.observe(&frame);
                 Poll::Ready(Some(Ok(frame.bytes)))
             }
             Err(error) => {
@@ -634,21 +673,7 @@ impl Stream for OutgoingEvents {
                     code = error.code,
                     "Upstream stream failed"
                 );
-                let mut data = json!({
-                    "type": "error",
-                    "code": error.code, "message": error.message,
-                    "error": {"type": "api_error", "message": error.message},
-                });
-                let next_sequence = self
-                    .sequence
-                    .map_or(Some(0), |sequence| sequence.checked_add(1));
-                if let Some(sequence) = next_sequence {
-                    data["sequence_number"] = json!(sequence);
-                } else {
-                    tracing::error!("Cannot represent the next SSE error sequence number");
-                }
-                let body = format!("event: error\ndata: {data}\n\n");
-                Poll::Ready(Some(Ok(Bytes::from(body))))
+                Poll::Ready(Some(Ok(self.failure(&error))))
             }
         }
     }
@@ -689,6 +714,48 @@ mod tests {
         drop(others);
         drop(admitted);
         drop(last.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_broken_stream_reports_one_failure_in_the_clients_protocol() {
+        use adapter_protocol::sse::SseEvent;
+        for (responses, kind, cause) in [
+            (true, "response.failed", "/response/error"),
+            (false, "error", ""),
+        ] {
+            let created =
+                json!({"type":"response.created","sequence_number":4,"response":{"id":"resp"}});
+            let first = Frame::encode(SseEvent::json("response.created", created)).unwrap();
+            let events = OutgoingEvents {
+                inner: Box::pin(futures_util::stream::iter([
+                    Err(AdapterError::upstream("The connection broke.")),
+                    Err(AdapterError::upstream("never reached")),
+                ])),
+                first: Some(Ok(first)),
+                responses,
+                response: Value::Null,
+                sequence: None,
+                finished: false,
+                guard: None,
+                _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            };
+            let sent = events.map(|bytes| bytes.unwrap()).collect::<Vec<_>>().await;
+            assert_eq!(sent.len(), 2);
+            let text = std::str::from_utf8(&sent[1]).unwrap().trim_end();
+            let data = text
+                .strip_prefix(&format!("event: {kind}\ndata: "))
+                .unwrap();
+            let data: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(data["type"], kind);
+            assert_eq!(data["sequence_number"], 5);
+            let cause = data.pointer(cause).unwrap();
+            assert_eq!(cause["code"], "upstream_error");
+            assert_eq!(cause["message"], "The connection broke.");
+            if responses {
+                assert_eq!(data["response"]["id"], "resp");
+                assert_eq!(data["response"]["status"], "failed");
+            }
+        }
     }
 
     #[test]

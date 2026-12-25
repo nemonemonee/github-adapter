@@ -225,18 +225,6 @@ pub(crate) fn error_status(status: u16) -> u16 {
     }
 }
 
-pub(crate) fn message(payload: &Value, fallback: &str) -> String {
-    payload
-        .get("error")
-        .filter(|value| value.is_object())
-        .and_then(|error| error.get("message"))
-        .or_else(|| payload.get("message"))
-        .and_then(Value::as_str)
-        .filter(|message| !message.is_empty())
-        .unwrap_or(fallback)
-        .to_owned()
-}
-
 pub(crate) fn content_type(response: &Response) -> Result<String> {
     response
         .headers()
