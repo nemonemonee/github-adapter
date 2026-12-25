@@ -38,8 +38,9 @@ Freehand 0.1.6 treats **any** `response.output_item.done` list as the whole
 answer, even if an item is missing or duplicated. This profile validates those
 snapshots without forwarding them. Text and argument deltas still stream. The
 terminal response supplies the ordered output, including encrypted reasoning
-from a matching snapshot if absent at completion. Standard clients continue to
-receive item events.
+from a matching snapshot if absent at completion. Just before it, once the whole
+reply is valid, the same items are sent as one event each: `freehand check`
+looks for them. Standard clients continue to receive the upstream's item events.
 
 ## History
 

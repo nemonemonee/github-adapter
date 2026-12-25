@@ -125,8 +125,8 @@ pub(super) fn redacted_stream(stream: FrameStream, redaction: Redaction) -> Fram
 }
 
 /// Freehand 0.1.6 substitutes any observed item.done snapshots for *all* of
-/// response.output. Give it one validated terminal list, not a partial or
-/// repeated list. Keep only opaque reasoning needed for the next turn.
+/// response.output. Hide the upstream's, which can be partial or repeated, and
+/// give it one validated list. Keep only opaque reasoning needed for the next turn.
 #[derive(Default)]
 pub(super) struct FreehandOutput {
     reasoning: BTreeMap<usize, Value>,
@@ -159,6 +159,20 @@ impl FreehandOutput {
             }
         }
         true
+    }
+
+    /// The validated list as item events: `freehand check` fails without any.
+    fn items(terminal: &SseEvent) -> Vec<SseEvent> {
+        let data = terminal.data.as_ref();
+        let output = data.and_then(|data| data["response"]["output"].as_array());
+        let items = output.into_iter().flatten().enumerate();
+        items
+            .map(|(index, item)| {
+                let kind = "response.output_item.done";
+                let data = serde_json::json!({"type": kind, "output_index": index, "item": item});
+                SseEvent::json(kind, data)
+            })
+            .collect()
     }
 }
 
@@ -253,8 +267,14 @@ impl Mode {
         let terminal = pending.ok_or_else(|| {
             AdapterError::upstream("The upstream closed the stream before its terminal event.")
         })?;
+        let mut ready = Vec::new();
         match self {
-            Self::Native { state, .. } => state.finish()?,
+            Self::Native { state, freehand } => {
+                state.finish()?;
+                if freehand.is_some() {
+                    ready = FreehandOutput::items(&terminal);
+                }
+            }
             Self::Bridge(state) => return state.finish(),
             Self::Direct(state) if state.seen.is_empty() || state.seen != state.finished => {
                 return Err(AdapterError::upstream(
@@ -263,7 +283,8 @@ impl Mode {
             }
             Self::Direct(_) => {}
         }
-        Ok(vec![terminal])
+        ready.push(terminal);
+        Ok(ready)
     }
 }
 

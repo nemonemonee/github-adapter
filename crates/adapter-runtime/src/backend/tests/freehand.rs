@@ -163,14 +163,27 @@ async fn interleaved_sessions_replay_one_complete_tool_call_and_their_own_reason
                     "response.created",
                     "response.output_text.delta",
                     "response.function_call_arguments.delta",
+                    "response.output_item.done",
+                    "response.output_item.done",
+                    "response.output_item.done",
                     "response.completed"
                 ]
             );
+            let items = events[3..6]
+                .iter()
+                .map(|e| e.data.as_ref().unwrap().clone())
+                .collect::<Vec<_>>();
             assert_eq!(events[0].data.as_ref().unwrap()["response"]["store"], false);
             let result = terminal_value(events.into_iter().next_back().unwrap()).unwrap();
             assert_eq!(result["store"], false);
             let output = result["output"].as_array().unwrap();
             assert_eq!(output.len(), 3);
+            for (index, item) in output.iter().enumerate() {
+                assert_eq!(
+                    items[index],
+                    json!({"type":"response.output_item.done","output_index":index,"item":item})
+                );
+            }
             let input = request["input"].as_array_mut().unwrap();
             input.extend_from_slice(output);
             input.push(json!({"type":"function_call_output", "call_id":output[2]["call_id"], "output":session}));
