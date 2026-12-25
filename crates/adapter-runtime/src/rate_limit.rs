@@ -4,6 +4,7 @@ use adapter_protocol::{AdapterError, Result, Value};
 use reqwest::Response;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
@@ -53,9 +54,32 @@ fn limited(seconds: Option<u64>, message: &str) -> AdapterError {
     error
 }
 
+/// What GitHub has limited, and so what has to wait.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Limit {
+    /// Inference on one model.
+    Model(String),
+    /// Inference on every model.
+    Account,
+    Catalog,
+    SignIn,
+}
+
+/// GitHub's session and weekly limits cover every model. Any other 429 speaks
+/// for the model that was asked for: another one gets its own answer.
+pub(crate) fn covers_account(details: &Value) -> bool {
+    let error = details.get("error").unwrap_or(details);
+    // GitHub's own clients allow for a suffix after a colon.
+    let code = error["code"].as_str().unwrap_or("").split(':').next();
+    matches!(
+        code,
+        Some("user_global_rate_limited" | "user_weekly_rate_limited")
+    )
+}
+
 /// Owned by one Copilot account, not by a connection or a refreshable token.
 #[derive(Default)]
-pub(crate) struct Cooldown(Mutex<Option<Window>>);
+pub(crate) struct Cooldown(Mutex<HashMap<Limit, Window>>);
 
 struct Window {
     start: Instant,
@@ -75,39 +99,42 @@ impl Window {
 }
 
 impl Cooldown {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Window>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Limit, Window>> {
         self.0.lock().unwrap_or_else(|error| {
             tracing::error!("Recovering the last recorded Copilot rate limit");
             error.into_inner()
         })
     }
 
-    pub(crate) fn record(&self, retry_after: Option<u64>) {
-        let mut window = self.lock();
+    pub(crate) fn record(&self, limit: Limit, retry_after: Option<u64>) {
+        let mut windows = self.lock();
         let now = Instant::now();
         let seconds = retry_after.unwrap_or(1);
-        if window
-            .as_ref()
+        if windows
+            .get(&limit)
             .is_none_or(|old| seconds >= old.remaining(now))
         {
-            *window = Some(Window {
-                start: now,
-                seconds,
-            });
+            let start = now;
+            windows.insert(limit, Window { start, seconds });
         }
     }
 
-    pub(crate) fn check(&self) -> Result<()> {
-        if let Some(window) = self.lock().as_ref() {
-            let remaining = window.remaining(Instant::now());
-            if remaining > 0 {
-                return Err(limited(
-                    Some(remaining),
-                    "GitHub rate-limited this account. No upstream request was sent.",
-                ));
-            }
+    pub(crate) fn check(&self, limit: &Limit) -> Result<()> {
+        let windows = self.lock();
+        let now = Instant::now();
+        let left = |limit| windows.get(limit).map_or(0, |window| window.remaining(now));
+        let own = left(limit);
+        let model = matches!(limit, Limit::Model(_));
+        let account = if model { left(&Limit::Account) } else { 0 };
+        let message = if model && own > account {
+            "GitHub rate-limited this model. No upstream request was sent. Other models may still be available."
+        } else {
+            "GitHub rate-limited this account. No upstream request was sent."
+        };
+        match own.max(account) {
+            0 => Ok(()),
+            remaining => Err(limited(Some(remaining), message)),
         }
-        Ok(())
     }
 }
 
@@ -144,11 +171,11 @@ mod tests {
     #[test]
     fn overlapping_limits_never_shorten_the_wait_and_expire_monotonically() {
         let cooldown = Cooldown::default();
-        cooldown.record(Some(60));
-        cooldown.record(None);
-        cooldown.record(Some(0));
-        let window = cooldown.lock();
-        let window = window.as_ref().unwrap();
+        for hint in [Some(60), None, Some(0)] {
+            cooldown.record(Limit::Catalog, hint);
+        }
+        let windows = cooldown.lock();
+        let window = &windows[&Limit::Catalog];
         assert_eq!(
             window.remaining(window.start + Duration::from_millis(59_999)),
             1
@@ -162,5 +189,22 @@ mod tests {
             extreme.remaining(window.start + Duration::from_secs(3600)),
             0
         );
+    }
+
+    #[test]
+    fn each_limit_holds_only_what_it_covers_and_the_longest_wait_wins() {
+        let cooldown = Cooldown::default();
+        let [busy, free] = ["busy", "free"].map(|id| Limit::Model(id.into()));
+        let left = |limit| {
+            let wait = cooldown.check(limit).err()?.retry_after?;
+            Some(wait.next_multiple_of(10))
+        };
+        cooldown.record(busy.clone(), Some(90));
+        assert_eq!((left(&busy), left(&free)), (Some(90), None));
+        cooldown.record(Limit::Account, Some(30));
+        assert_eq!((left(&busy), left(&free)), (Some(90), Some(30)));
+        assert_eq!((left(&Limit::Catalog), left(&Limit::SignIn)), (None, None));
+        cooldown.record(Limit::SignIn, Some(60));
+        assert_eq!((left(&Limit::SignIn), left(&free)), (Some(60), Some(30)));
     }
 }

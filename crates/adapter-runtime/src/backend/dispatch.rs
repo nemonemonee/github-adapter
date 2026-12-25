@@ -3,7 +3,8 @@
 
 use super::{Backend, Binding, Prepared};
 use crate::context::RequestContext;
-use crate::{rate_limit, transport};
+use crate::rate_limit::{self, Limit};
+use crate::transport;
 use adapter_protocol::{AdapterError, Result};
 use reqwest::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{RequestBuilder, Response};
@@ -19,6 +20,14 @@ impl Operation<'_> {
         match self {
             Self::Health(binding) | Self::Models(binding) => binding,
             Self::Inference(prepared) => &prepared.binding,
+        }
+    }
+
+    /// What a 429 answer to this call limits, unless GitHub says it covers more.
+    fn limit(&self) -> Limit {
+        match self {
+            Self::Health(_) | Self::Models(_) => Limit::Catalog,
+            Self::Inference(prepared) => Limit::Model(prepared.route.model.clone()),
         }
     }
 
@@ -79,7 +88,7 @@ impl Operation<'_> {
             return Ok(request);
         };
         session.check()?;
-        auth.cooldown.check()?;
+        auth.cooldown.check(&self.limit())?;
         let mut initiator = "user";
         if let Self::Inference(prepared) = self {
             if !prepared.native {
@@ -152,10 +161,18 @@ impl Backend {
                     response.headers(),
                     "The selected upstream returned HTTP 429.",
                 );
-                if let Binding::Github { auth, .. } = operation.binding() {
-                    auth.cooldown.record(error.retry_after);
+                let hold = |limit| {
+                    if let Binding::Github { auth, .. } = operation.binding() {
+                        auth.cooldown.record(limit, error.retry_after);
+                    }
+                };
+                // The details can stall or be cancelled. Hold what the headers say first.
+                hold(operation.limit());
+                let details = rate_limit::details(response, context).await?;
+                if rate_limit::covers_account(&details) {
+                    hold(Limit::Account);
                 }
-                rate_limit::details(response, context).await?
+                details
             } else {
                 error = upstream_error(status);
                 transport::read_json(

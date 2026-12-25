@@ -70,11 +70,13 @@ their bodies. A full queue or expired wait returns HTTP 429 with
 
 An upstream HTTP 429 returns `error.code: rate_limit_exceeded` even if its error
 body is missing or unreadable. A valid `Retry-After` delay or HTTP date is
-returned as seconds. Clients sharing the selected GitHub account in this adapter
-see the remaining wait without another upstream call. The adapter suppresses
-calls for up to an hour (one second without a usable hint), but reports the full
-advised delay. It does not replay the request or change model, account or provider.
-MAI does not share this cooldown.
+returned as seconds. Later requests for that model see the remaining wait without
+another upstream call, whichever client sends them. Other models keep working
+unless GitHub names a limit on the whole account. The model list and the sign-in
+refresh wait only for their own limits. The adapter suppresses calls for up to an
+hour (one second without a usable hint), but reports the full advised delay. It
+does not replay the request or change model, account or provider. MAI does not
+share this cooldown.
 
 ## Boundaries
 

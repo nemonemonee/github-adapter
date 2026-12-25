@@ -2,6 +2,7 @@ mod freehand;
 mod publication;
 
 use super::*;
+use crate::rate_limit::Limit;
 use crate::selection::Capability;
 use crate::test_support::{
     CacheFile, Fixture, Recorded, Reply, authorization, frames, model, response,
@@ -1156,7 +1157,7 @@ async fn github_429_survives_stalled_details_and_suppresses_other_clients_withou
 }
 
 #[tokio::test]
-async fn cancelling_a_stalled_429_body_keeps_the_already_observed_account_limit() {
+async fn cancelling_a_stalled_429_body_keeps_the_already_observed_limit() {
     let (fixture, backend) = github(vec![model("m", true)], |_, _| {
         Reply::gated(Vec::new(), b"never sent".to_vec(), Arc::new(Notify::new()))
             .status(429)
@@ -1174,7 +1175,7 @@ async fn cancelling_a_stalled_429_body_keeps_the_already_observed_account_limit(
     tokio::select! {
         result = &mut first => panic!("the detail read should still be pending: {result:?}"),
         _ = async {
-            while auth.cooldown.check().is_ok() {
+            while auth.cooldown.check(&Limit::Model("m".into())).is_ok() {
                 tokio::task::yield_now().await;
             }
         } => {}
@@ -1220,6 +1221,74 @@ async fn malformed_rate_limit_bodies_keep_hints_and_valid_details_are_redacted()
         .unwrap_err();
     assert_eq!(third.retry_after, Some(1));
     assert_eq!(inference_requests(&fixture).len(), 2);
+}
+
+#[tokio::test]
+async fn one_models_rate_limit_leaves_other_models_and_the_model_list_available() {
+    for code in [
+        "user_model_rate_limited",
+        "integration_rate_limited",
+        "rate_limited",
+    ] {
+        let (fixture, backend) = github(
+            vec![model("busy", true), model("free", true)],
+            move |request, _| {
+                if request.json()["model"] == "free" {
+                    return Reply::json(response("answered", "ok"));
+                }
+                Reply::json(json!({"error":{"code":code,"message":"Slow down."}}))
+                    .status(429)
+                    .header("Retry-After", "1800")
+            },
+        )
+        .await;
+        let ask = |model| backend.complete_responses(json!({"model":model,"input":"x"}), context());
+        let first = ask("busy").await.unwrap_err();
+        assert_eq!((first.status, first.retry_after), (429, Some(1800)));
+        assert_eq!(first.message, "Slow down.");
+        let waiting = ask("busy").await.unwrap_err();
+        assert_eq!(waiting.status, 429);
+        assert!(
+            waiting
+                .retry_after
+                .is_some_and(|s| (1700..=1800).contains(&s))
+        );
+        assert_eq!(inference_requests(&fixture).len(), 1);
+
+        assert_eq!(ask("free").await.unwrap()["id"], "answered");
+        backend.models(&context(), true).await.unwrap();
+        assert_eq!(ask("busy").await.unwrap_err().status, 429);
+        assert_eq!(inference_requests(&fixture).len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn an_account_rate_limit_covers_every_model_but_not_the_model_list() {
+    for details in [
+        json!({"error":{"code":"user_global_rate_limited","message":"Session limit."}}),
+        json!({"error":{"code":"user_weekly_rate_limited:suffix"}}),
+        json!({"code":"user_weekly_rate_limited","message":"Weekly limit."}),
+    ] {
+        let (fixture, backend) = github(
+            vec![model("first", true), model("second", true)],
+            move |_, _| {
+                Reply::json(details.clone())
+                    .status(429)
+                    .header("Retry-After", "600")
+            },
+        )
+        .await;
+        for id in ["first", "second"] {
+            let error = backend
+                .complete_responses(json!({"model":id,"input":"x"}), context())
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, 429);
+            assert!(error.retry_after.is_some_and(|s| (500..=600).contains(&s)));
+        }
+        assert_eq!(inference_requests(&fixture).len(), 1);
+        backend.models(&context(), true).await.unwrap();
+    }
 }
 
 #[tokio::test]

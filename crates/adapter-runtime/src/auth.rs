@@ -1,7 +1,7 @@
 //! GitHub identity and OAuth device flow. No credential persistence or UI.
 
 use crate::context::RequestContext;
-use crate::rate_limit::{self, Cooldown};
+use crate::rate_limit::{self, Cooldown, Limit};
 use crate::transport::{self, Redaction};
 use adapter_protocol::{AdapterError, Result, Value};
 use reqwest::Client;
@@ -588,7 +588,7 @@ impl CopilotAuth {
         {
             return Ok(session.clone());
         }
-        self.cooldown.check()?;
+        self.cooldown.check(&Limit::SignIn)?;
         let previous = self.lock()?.take();
         let redaction = Redaction::new(&[self.credential.token()]);
         let result = async {
@@ -603,7 +603,7 @@ impl CopilotAuth {
                 .await
                 .inspect_err(|error| {
                     if error.status == 429 {
-                        self.cooldown.record(error.retry_after);
+                        self.cooldown.record(Limit::SignIn, error.retry_after);
                     }
                 })?;
             success(status, "Copilot authorization")?;
