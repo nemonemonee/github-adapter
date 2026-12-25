@@ -343,6 +343,43 @@ async fn a_hidden_tool_snapshot_still_blocks_encrypted_state_retry() {
 }
 
 #[tokio::test]
+async fn only_freehand_is_left_to_sit_out_a_long_wait() {
+    for (profile, wait, reason) in [
+        (
+            Profile::Standard,
+            None,
+            "Slow down. The advised wait is 30 minutes.",
+        ),
+        (Profile::Freehand, Some("1800"), "Slow down."),
+    ] {
+        let (_fixture, backend) = github_for(profile, vec![astra()], |_, _| {
+            Reply::json(json!({"error":{"code":"user_model_rate_limited","message":"Slow down."}}))
+                .status(429)
+                .header("Retry-After", "1800")
+        })
+        .await;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let options = crate::server::ServerOptions::default();
+        let server = crate::server::serve(listener, backend, options, shutdown.clone());
+        let server = tokio::spawn(server);
+        let client = transport::client(true).unwrap();
+        let reply = client.post(endpoint).json(&prompt("a")).send().await;
+        let reply = reply.unwrap();
+        assert_eq!(reply.status(), 429);
+        let header = reply.headers().get("Retry-After");
+        assert_eq!(header.map(|value| value.to_str().unwrap()), wait);
+        let error = reply.json::<Value>().await.unwrap();
+        assert_eq!(error["error"]["message"], reason);
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn dispatch_uses_the_same_reasoning_levels_as_the_picker() {
     let m = worker(ASTRA, true, json!(["ultra", "high"]));
     let (fixture, backend) = github_for(Profile::Freehand, vec![m], lookup).await;
