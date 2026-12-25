@@ -17,13 +17,18 @@ pub fn same(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
+/// Observations repeat and arrive out of order: keep the longest length seen.
+pub fn longest(required: usize, length: usize) -> usize {
+    if required < length { length } else { required }
+}
+
 pub fn starts(value: &[u8], first: u8) -> bool {
     value.len() != 0 && value[0] == first
 }
 
 /// Match an ASCII protocol tag, never a piece of user-provided text.
 pub fn tag(token: &[u8], value: &[u8]) -> bool {
-    token.len() >= 2 && token[0] == b'"' && same(&token[1..token.len() - 1], value)
+    token.len() >= 2 && token.len() - 2 == value.len() && token[0] == b'"' && same(&token[1..token.len() - 1], value)
 }
 
 pub fn boolean(value: &[u8]) -> bool {
@@ -34,25 +39,38 @@ pub fn absent(value: &[u8]) -> bool {
     value.len() == 0 || same(value, b"null")
 }
 
-/// Index, or the exclusive bound if absent, malformed or out of range.
-pub fn index(number: &[u8], bound: usize) -> usize {
-    if number.len() == 0 {
-        return bound;
+// A missing optional count differs from a present null, fraction or overflow.
+fn number(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() == 0 {
+        return None;
     }
-    let mut i = 0;
     let mut n = 0usize;
-    while i < number.len() {
-        let digit = number[i];
-        if digit < b'0' || digit > b'9' || n > (usize::MAX - 9) / 10 {
-            return bound;
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch < b'0' || ch > b'9' {
+            return None;
         }
-        n = n * 10 + (digit - b'0') as usize;
-        if n >= bound {
-            return bound;
+        let digit = (ch - b'0') as usize;
+        if n > (usize::MAX - digit) / 10 {
+            return None;
         }
+        n = n * 10 + digit;
         i += 1;
     }
-    n
+    Some(n)
+}
+
+pub fn unsigned(bytes: &[u8]) -> bool {
+    match number(bytes) { Some(_) => true, None => false }
+}
+
+/// Index, or the exclusive bound if absent, malformed or out of range.
+pub fn index(bytes: &[u8], bound: usize) -> usize {
+    match number(bytes) {
+        Some(n) => if n < bound { n } else { bound },
+        None => bound,
+    }
 }
 
 fn boundary(data: &[u8], at: usize) -> usize {
@@ -108,23 +126,26 @@ impl<'a> Tokens<'a> {
         self.pos = stop;
         b""
     }
+
+    pub fn find(mut self, name: &[u8]) -> &'a [u8] {
+        loop {
+            let key = self.next();
+            if key.len() == 0 {
+                return b"";
+            }
+            let value = self.next();
+            if tag(key, name) {
+                return value;
+            }
+        }
+    }
 }
 
 pub fn field<'a>(object: &'a [u8], name: &[u8]) -> &'a [u8] {
     if !starts(object, b'{') {
         return b"";
     }
-    let mut fields = Tokens::new(object);
-    loop {
-        let key = fields.next();
-        if key.len() == 0 {
-            return b"";
-        }
-        if tag(key, name) {
-            return fields.next();
-        }
-        fields.next();
-    }
+    Tokens::new(object).find(name)
 }
 
 pub fn contains(array: &[u8], value: &[u8]) -> bool {
@@ -161,11 +182,7 @@ impl<'a> Record<'a> {
             self.valid = false;
             return;
         }
-        let mut i = 0;
-        while i < bytes.len() {
-            self.data[self.len + i] = bytes[i];
-            i += 1;
-        }
+        self.data[self.len..self.len + bytes.len()].copy_from_slice(bytes);
         self.len += bytes.len();
     }
 

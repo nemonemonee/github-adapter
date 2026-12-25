@@ -1,0 +1,149 @@
+//! Decode the envelope once. No text search in arguments, annotations, or
+//! extension objects. Only events which actually name an item require a slot.
+use crate::deltas::Update;
+use crate::identities::nonempty;
+use crate::wire::{absent, index, starts, tag, unsigned, Tokens};
+
+/// Every item-specific event has one route. A completion is still scoped to
+/// its item even when the peer omitted both the ID and the index.
+#[derive(Clone, Copy)]
+pub enum Change<'a> {
+    Other,
+    Item(Update),
+    Arguments(Update),
+    Text(&'a [u8], Update),
+    Part(bool, Update),
+    Annotation,
+}
+
+pub fn change(kind: &[u8]) -> Change<'_> {
+    if tag(kind, b"response.function_call_arguments.delta") {
+        Change::Arguments(Update::Delta)
+    } else if tag(kind, b"response.output_text.delta") {
+        Change::Text(b"\"output_text\"", Update::Delta)
+    } else if tag(kind, b"response.output_item.added") {
+        Change::Item(Update::Added)
+    } else if tag(kind, b"response.output_item.done") {
+        Change::Item(Update::Done)
+    } else if tag(kind, b"response.function_call_arguments.done") {
+        Change::Arguments(Update::Done)
+    } else if tag(kind, b"response.output_text.done") {
+        Change::Text(b"\"output_text\"", Update::Done)
+    } else if tag(kind, b"response.refusal.delta") {
+        Change::Text(b"\"refusal\"", Update::Delta)
+    } else if tag(kind, b"response.refusal.done") {
+        Change::Text(b"\"refusal\"", Update::Done)
+    } else if tag(kind, b"response.reasoning_text.delta") {
+        Change::Text(b"\"reasoning_text\"", Update::Delta)
+    } else if tag(kind, b"response.reasoning_text.done") {
+        Change::Text(b"\"reasoning_text\"", Update::Done)
+    } else if tag(kind, b"response.reasoning_summary_text.delta") {
+        Change::Text(b"\"summary_text\"", Update::Delta)
+    } else if tag(kind, b"response.reasoning_summary_text.done") {
+        Change::Text(b"\"summary_text\"", Update::Done)
+    } else if tag(kind, b"response.content_part.added") {
+        Change::Part(false, Update::Added)
+    } else if tag(kind, b"response.content_part.done") {
+        Change::Part(false, Update::Done)
+    } else if tag(kind, b"response.reasoning_summary_part.added") {
+        Change::Part(true, Update::Added)
+    } else if tag(kind, b"response.reasoning_summary_part.done") {
+        Change::Part(true, Update::Done)
+    } else if tag(kind, b"response.output_text.annotation.added") {
+        Change::Annotation
+    } else {
+        Change::Other
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Frame<'a> {
+    pub kind: &'a [u8],
+    pub item: &'a [u8],
+    pub id: &'a [u8],
+    pub name: &'a [u8],
+    pub call: &'a [u8],
+    pub delta: &'a [u8],
+    pub resource: bool,
+    pub output: usize,
+    pub content: usize,
+    pub summary: usize,
+}
+
+impl<'a> Frame<'a> {
+    pub fn read(event: &'a [u8]) -> Option<Self> {
+        let mut frame = Self {
+            kind: b"", item: b"", id: b"", name: b"", call: b"", delta: b"", resource: false,
+            output: 64, content: 64, summary: 64,
+        };
+        let mut fields = Tokens::new(event);
+        loop {
+            let key = fields.next();
+            if key.len() == 0 {
+                break;
+            }
+            let value = fields.next();
+            if tag(key, b"delta") {
+                frame.delta = value;
+            } else if tag(key, b"type") {
+                frame.kind = value;
+            } else if tag(key, b"item_id") {
+                frame.id = value;
+            } else if tag(key, b"output_index") {
+                frame.output = index(value, 64);
+                if frame.output == 64 {
+                    return None;
+                }
+            } else if tag(key, b"content_index") {
+                frame.content = index(value, 64);
+                if frame.content == 64 {
+                    return None;
+                }
+            } else if tag(key, b"summary_index") {
+                frame.summary = index(value, 64);
+                if frame.summary == 64 {
+                    return None;
+                }
+            } else if tag(key, b"name") {
+                frame.name = value;
+            } else if tag(key, b"call_id") {
+                frame.call = value;
+            } else if tag(key, b"item") {
+                frame.item = value;
+            } else if tag(key, b"response") {
+                frame.resource = true;
+            } else if tag(key, b"sequence_number") || tag(key, b"created_at") {
+                if !unsigned(value) {
+                    return None;
+                }
+            } else if tag(key, b"annotation_index") && index(value, 8192) == 8192 {
+                return None;
+            } else if tag(key, b"phase") && !absent(value) && !nonempty(value) {
+                return None;
+            } else if tag(key, b"response_id") && !nonempty(value) {
+                return None;
+            }
+        }
+        Some(frame)
+    }
+}
+
+pub fn usage(value: &[u8]) -> bool {
+    if absent(value) {
+        return true;
+    }
+    if !starts(value, b'{') {
+        return false;
+    }
+    let mut fields = Tokens::new(value);
+    loop {
+        let key = fields.next();
+        if key.len() == 0 {
+            return true;
+        }
+        let count = fields.next();
+        if (tag(key, b"input_tokens") || tag(key, b"output_tokens") || tag(key, b"total_tokens")) && !unsigned(count) {
+            return false;
+        }
+    }
+}

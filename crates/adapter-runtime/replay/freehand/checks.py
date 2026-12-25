@@ -80,9 +80,36 @@ class Worker(unittest.TestCase):
         self.events.append(self.events[-1])
         self.exchange(3)
 
-    def test_interleaved_runs(self):
-        # One run per channel switch. A 257th run or a conflicting final
-        # argument is rejected, even when the other 255 deltas are valid.
+    def test_answer_keeps_what_was_announced(self):
+        _, message, call = self.items
+        created, final = self.events[0], self.events[-1]
+        refusal = dict(message, content=[{'type': 'refusal', 'refusal': 'Yes.'}])
+        for name, live, output in [
+            ('renamed tool', {'type': 'response.output_item.added', 'output_index': 0,
+                              'item': dict(call, name='other', arguments='')}, [call]),
+            ('missing item', dict(created, response=dict(created['response'], output=[message])), []),
+            ('changed refusal', {'type': 'response.refusal.delta', 'item_id': 'msg', 'output_index': 0,
+                                 'content_index': 0, 'delta': 'No.'}, [refusal]),
+        ]:
+            with self.subTest(name):
+                final['response']['output'] = output
+                self.events = [live, final]
+                self.exchange(3)
+
+    def test_valid_replies_are_not_refused(self):
+        # Text can begin in the announcement, and other events are the peer's own.
+        message, final = self.items[1], self.events[-1]
+        opening = dict(message, content=[dict(message['content'][0], text='Looking')])
+        extension = {'type': 'extension', 'item_id': 'not-an-output'}
+        final['response']['output'] = [message]
+        self.events = [{'type': 'response.output_item.added', 'output_index': 0, 'item': opening}, extension,
+                       {'type': 'response.output_text.delta', 'item_id': 'msg', 'output_index': 0,
+                        'content_index': 0, 'delta': ' up.'}, final]
+        self.assertEqual(self.exchange()[2], extension)
+
+    def test_interleaved_fragments(self):
+        # Two calls arrive one byte at a time, in turn. Each must add up to its
+        # own final arguments, however often the stream switches between them.
         a, b = self.items[2], dict(self.items[2], id='second', call_id='call-second')
         a['arguments'] = '"' + 'x' * 126 + '"'
         b['arguments'] = '"' + 'y' * 126 + '"'
@@ -96,7 +123,7 @@ class Worker(unittest.TestCase):
         a['arguments'] += ' '
         self.exchange(3)
         self.events.insert(-1, dict(deltas[0], delta=' '))
-        self.exchange(3)
+        self.exchange()
         self.events = [*deltas[:2], dict(deltas[0], type='response.function_call_arguments.done',
                                          arguments='not-a-prefix'), final]
         self.exchange(3)

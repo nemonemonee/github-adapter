@@ -1,9 +1,11 @@
-//! Preserve visible deltas but expose one authoritative output list. FreeHand
-//! 0.1.6 substitutes any observed item.done list for the terminal output.
-use crate::deltas::Deltas;
-use crate::identities::Identity;
-use crate::policy;
-use crate::wire::{absent, field, index, same, starts, tag, Record, Tokens};
+//! Only one authoritative output list reaches FreeHand. Initial snapshots and
+//! deltas are visible. Validate item.done but withhold it: FreeHand 0.1.6
+//! would replace the whole terminal list with even one of those events.
+use crate::deltas::{Tape, Update};
+use crate::events::{change, usage, Change, Frame};
+use crate::identities::{nonempty, Owners};
+use crate::items::{Item, Store};
+use crate::wire::{absent, longest, same, starts, tag, unsigned, Record, Tokens};
 use replay::{Delivery, Gate, ReplayPolicy};
 
 #[derive(Clone, Copy)]
@@ -14,108 +16,30 @@ pub enum Step {
     Reject,
 }
 
-#[derive(Clone, Copy)]
-struct Span {
-    start: usize,
-    end: usize,
+/// Only response.* events describe this turn. Others are the peer's own.
+fn protocol(kind: &[u8]) -> bool {
+    kind.len() > 10 && same(&kind[..10], b"\"response.")
 }
 
 #[derive(Drop)]
 pub struct Stream<'a> {
-    saved: Record<'a>,
-    deltas: Deltas<'a>,
-    items: [Span; 64],
+    store: Store<'a>,
+    items: &'a mut [Item],
     required: usize,
 }
 
-/// The terminal owns the order and encrypted values. A snapshot may fill a
-/// hole, but never overwrite a receipt or change the identity of a tool.
-fn restore(snapshot: &[u8], item: &[u8], out: &mut Record<'_>) -> bool {
-    if !starts(item, b'{') {
-        return false;
-    }
-    if snapshot.len() == 0 {
-        out.append(item);
-        return true;
-    }
-    let mut keys = Tokens::new(b"[\"type\",\"id\",\"call_id\",\"name\",\"arguments\",\"content\"]");
-    loop {
-        let key = keys.next();
-        if key.len() == 0 {
-            break;
-        }
-        let name = &key[1..key.len() - 1];
-        let expected = field(snapshot, name);
-        if !absent(expected) && !same(expected, field(item, name)) {
-            return false;
-        }
-    }
-    let encrypted = b"encrypted_content";
-    let receipt = field(snapshot, encrypted);
-    let reasoning = tag(field(item, b"type"), b"reasoning");
-    if !policy::restore(reasoning, starts(receipt, b'"'), absent(field(item, encrypted))) {
-        out.append(item);
-        return true;
-    }
-    let mut fields = Tokens::new(item);
-    out.append(b"{");
-    out.pair(b"\"encrypted_content\"", receipt);
-    loop {
-        let key = fields.next();
-        if key.len() == 0 {
-            break;
-        }
-        let value = fields.next();
-        if !tag(key, encrypted) {
-            out.pair(key, value);
-        }
-    }
-    out.append(b"}");
-    true
-}
-
 impl<'a> Stream<'a> {
-    pub fn new(memory: &'a mut [u8], fragments: &'a mut [u8]) -> Self {
-        Self {
-            saved: Record::new(memory),
-            deltas: Deltas::new(fragments),
-            items: [Span { start: 0, end: 0 }; 64],
-            required: 0,
-        }
+    pub fn new(keys: &'a mut [u8], tape: Tape<'a>, items: &'a mut [Item]) -> Self {
+        let store = Store { keys: Record::new(keys), tape, ids: Owners::new(), calls: Owners::new() };
+        Self { store, items, required: 0 }
     }
 
-    fn snapshot(&self, at: usize) -> &[u8] {
-        let span = self.items[at];
-        &self.saved.data[span.start..span.end]
-    }
-
-    fn remember(&mut self, at: usize, event: &[u8]) -> bool {
-        let item = field(event, b"item");
-        if at >= 64 || !starts(item, b'{') || !starts(field(item, b"type"), b'"') {
-            return false;
-        }
-        if !self.deltas.matches(at, item) {
-            return false;
-        }
-        let previous = self.snapshot(at);
-        if previous.len() != 0 {
-            return same(previous, item);
-        }
-        let begin = self.saved.len;
-        self.saved.append(item);
-        if !self.saved.valid {
-            return false;
-        }
-        self.items[at] = Span { start: begin, end: self.saved.len };
-        true
-    }
-
-    fn output(&self, array: &[u8], out: &mut Record<'_>) -> bool {
+    fn output(&mut self, array: &[u8], terminal: bool, completed: bool, out: &mut Record<'_>) -> bool {
         if !starts(array, b'[') {
             return false;
         }
         let mut items = Tokens::new(array);
-        let mut seen = [Identity::empty(); 64];
+        let update = if terminal { Update::Terminal } else { Update::Initial };
         let mut at = 0;
         out.append(b"[");
         loop {
@@ -123,24 +47,34 @@ impl<'a> Stream<'a> {
             if item.len() == 0 {
                 break;
             }
+            if at >= self.items.len() || !self.items[at].snapshot(&mut self.store, at, item, update, completed, false) {
+                return false;
+            }
             if at > 0 {
                 out.append(b",");
             }
-            if !Identity::claim(&mut seen, at, item) || !self.deltas.matches(at, item)
-                || !restore(self.snapshot(at), item, out) {
-                return false;
+            if terminal {
+                self.items[at].publish(&self.store, item, out);
+            } else {
+                out.append(item);
             }
             at += 1;
         }
         out.append(b"]");
-        at >= self.required
+        if terminal {
+            return at >= self.required;
+        }
+        self.required = longest(self.required, at);
+        true
     }
 
-    fn resource(&self, source: &[u8], terminal: bool, out: &mut Record<'_>) -> bool {
-        if !starts(source, b'{') || !absent(field(source, b"error")) {
+    fn resource(&mut self, source: &[u8], terminal: bool, completed: bool, out: &mut Record<'_>) -> bool {
+        if !starts(source, b'{') {
             return false;
         }
         out.append(b"{\"store\":false");
+        let mut identified = false;
+        let mut matched = false;
         if terminal {
             out.pair(b"\"previous_response_id\"", b"null");
         }
@@ -152,22 +86,40 @@ impl<'a> Stream<'a> {
                 break;
             }
             let value = fields.next();
-            if tag(key, b"store") || tag(key, b"previous_response_id") {
+            if tag(key, b"store") || (terminal && tag(key, b"previous_response_id")) {
                 continue;
             }
+            if tag(key, b"id") {
+                if !nonempty(value) {
+                    return false;
+                }
+                identified = true;
+            } else if tag(key, b"status") {
+                if !nonempty(value) {
+                    return false;
+                }
+                matched = if completed { tag(value, b"completed") } else { tag(value, b"incomplete") };
+            } else if (tag(key, b"error") && !absent(value)) || (tag(key, b"created_at") && !unsigned(value))
+                || (tag(key, b"usage") && !usage(value)) {
+                return false;
+            }
             out.member(key);
-            if terminal && tag(key, b"output") {
-                covered = self.output(value, out);
+            if tag(key, b"output") {
+                if !self.output(value, terminal, completed, out) {
+                    return false;
+                }
+                covered = true;
             } else {
                 out.append(value);
             }
         }
         out.append(b"}");
-        !terminal || covered
+        !terminal || (covered && identified && matched)
     }
 
-    fn write(&self, event: &[u8], terminal: bool, out: &mut Record<'_>) -> bool {
+    fn write(&mut self, event: &[u8], terminal: bool, completed: bool, out: &mut Record<'_>) -> bool {
         let mut fields = Tokens::new(event);
+        let mut resource = false;
         out.append(b"{");
         loop {
             let key = fields.next();
@@ -177,54 +129,64 @@ impl<'a> Stream<'a> {
             let value = fields.next();
             out.member(key);
             if tag(key, b"response") {
-                if !self.resource(value, terminal, out) {
+                if !self.resource(value, terminal, completed, out) {
                     return false;
                 }
+                resource = true;
             } else {
                 out.append(value);
             }
         }
         out.append(b"}");
-        out.valid
+        out.valid && (!terminal || resource)
     }
 
     pub fn accept(&mut self, pending: bool, event: &[u8], out: &mut Record<'_>) -> Step {
-        let kind = field(event, b"type");
-        if !starts(kind, b'"') || tag(kind, b"error") || tag(kind, b"response.failed")
-            || tag(kind, b"response.cancelled") {
+        let frame = match Frame::read(event) { Some(frame) => frame, None => return Step::Reject };
+        let kind = frame.kind;
+        if tag(kind, b"error") || tag(kind, b"response.failed") || tag(kind, b"response.cancelled") {
             return Step::Reject;
         }
-        let observed = field(event, b"output_index");
-        let slot = index(observed, self.items.len());
-        if observed.len() != 0 {
-            if slot == self.items.len() {
+        if kind.len() != 0 && !starts(kind, b'"') {
+            return Step::Reject;
+        }
+        if !protocol(kind) {
+            out.append(event);
+            return if pending || !out.valid { Step::Reject } else { Step::Forward };
+        }
+        let completed = tag(kind, b"response.completed");
+        let terminal = completed || tag(kind, b"response.incomplete");
+        let update = change(kind);
+        let observed = match update {
+            Change::Other => frame.id.len() != 0 || frame.item.len() != 0,
+            _ => true,
+        };
+        if observed {
+            let slot = frame.output;
+            if slot >= self.items.len() || !self.items[slot].event(&mut self.store, &frame, update, event) {
                 return Step::Reject;
             }
-            self.required = policy::extend(self.required, slot + 1);
+            self.required = longest(self.required, slot + 1);
         }
-        let done = tag(kind, b"response.completed");
-        let incomplete = tag(kind, b"response.incomplete");
-        match Gate::delivery(pending, done || incomplete) {
+        match Gate::delivery(pending, terminal) {
             Delivery::Reject => Step::Reject,
             Delivery::Hold => {
-                let resource = field(event, b"response");
-                let id = field(resource, b"id");
-                let status = field(resource, b"status");
-                if id.len() < 3 || !starts(id, b'"') || (done && !tag(status, b"completed"))
-                    || (incomplete && !tag(status, b"incomplete")) || !self.write(event, true, out) {
-                    return Step::Reject;
-                }
-                Step::Hold
+                if self.write(event, true, completed, out) { Step::Hold } else { Step::Reject }
             }
             Delivery::Forward => {
+                if frame.resource {
+                    if !self.write(event, false, false, out) {
+                        return Step::Reject;
+                    }
+                }
                 if tag(kind, b"response.output_item.done") {
-                    return if self.remember(slot, event) { Step::Remember } else { Step::Reject };
+                    out.len = 0;
+                    return Step::Remember;
                 }
-                let closed = slot < self.items.len() && self.items[slot].end != 0;
-                if !self.deltas.observe(kind, event, slot, closed) {
-                    return Step::Reject;
+                if !frame.resource {
+                    out.append(event);
                 }
-                if self.write(event, false, out) { Step::Forward } else { Step::Reject }
+                Step::Forward
             }
         }
     }

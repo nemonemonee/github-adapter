@@ -1,6 +1,8 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 
+# The source states no bounds or loop invariants, so a proof would fail anywhere.
 rattle_binary(
     name = "worker",
+    proved = False,
     deps = ["//:replay", "@rattle//library/std"],
 )

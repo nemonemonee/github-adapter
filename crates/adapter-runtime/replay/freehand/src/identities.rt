@@ -1,43 +1,82 @@
-//! Track both domains: a unique item ID does not imply a unique tool call.
-//! Borrow slices from the final record instead of copying the names or IDs.
-use crate::wire::{absent, field, same, starts, tag};
+//! Remember stable fields once. Tokens borrow their bytes from the current
+//! record; spans refer only to the per-turn store, never to a reused input page.
+use crate::wire::{same, starts, Record};
+
+pub fn nonempty(token: &[u8]) -> bool {
+    token.len() > 2 && starts(token, b'"')
+}
 
 #[derive(Clone, Copy)]
-pub struct Identity<'a> {
-    item: &'a [u8],
-    call: &'a [u8],
+pub struct Span {
+    start: u32,
+    end: u32,
 }
 
-fn nonempty(value: &[u8]) -> bool {
-    starts(value, b'"') && value.len() > 2
-}
-
-impl<'a> Identity<'a> {
+impl Span {
     pub fn empty() -> Self {
-        Self { item: b"", call: b"" }
+        Self { start: 0, end: 0 }
     }
 
-    // Only the preceding slots own IDs. Different calls may request the
-    // same tool with the very same arguments, but not under the same ID.
-    pub fn claim(seen: &mut [Self], at: usize, item: &'a [u8]) -> bool {
-        let kind = field(item, b"type");
-        let id = field(item, b"id");
-        let call = field(item, b"call_id");
-        if at >= seen.len() || !nonempty(kind) || (id.len() != 0 && !nonempty(id)) {
+    pub fn present(self) -> bool {
+        self.end != 0
+    }
+
+    pub fn read(self, data: &[u8]) -> &[u8] {
+        &data[self.start as usize..self.end as usize]
+    }
+
+    // Only an opaque reasoning receipt can be superseded by a later one.
+    pub fn save(&mut self, store: &mut Record<'_>, token: &[u8]) -> bool {
+        let start = store.len;
+        store.append(token);
+        if !store.valid || store.len > u32::MAX as usize {
             return false;
         }
-        if tag(kind, b"function_call") && (!nonempty(call)
-            || !nonempty(field(item, b"name")) || !starts(field(item, b"arguments"), b'"')) {
-            return false;
-        }
-        let mut i = 0;
-        while i < at {
-            if (!absent(id) && same(seen[i].item, id)) || (!absent(call) && same(seen[i].call, call)) {
-                return false;
-            }
-            i += 1;
-        }
-        seen[at] = Self { item: id, call };
+        self.start = start as u32;
+        self.end = store.len as u32;
         true
+    }
+
+    pub fn bind(&mut self, store: &mut Record<'_>, token: &[u8]) -> bool {
+        if !nonempty(token) {
+            return false;
+        }
+        if self.present() {
+            return same(self.read(store.data), token);
+        }
+        self.save(store, token)
+    }
+}
+
+/// Item IDs and call IDs form separate namespaces. A duplicate is rejected
+/// on the first conflicting observation, before it can be forwarded live.
+#[derive(Clone, Copy)]
+pub struct Owners {
+    slots: [Span; 64],
+}
+
+impl Owners {
+    pub fn new() -> Self {
+        Self { slots: [Span::empty(); 64] }
+    }
+
+    pub fn claim(&mut self, store: &mut Record<'_>, slot: usize, id: &[u8], required: bool) -> bool {
+        if id.len() == 0 {
+            return !required;
+        }
+        if !self.slots[slot].present() {
+            let mut i = 0;
+            while i < self.slots.len() {
+                if same(self.slots[i].read(store.data), id) {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        self.slots[slot].bind(store, id)
+    }
+
+    pub fn known(&self, slot: usize) -> bool {
+        self.slots[slot].present()
     }
 }

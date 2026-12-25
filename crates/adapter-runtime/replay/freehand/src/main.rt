@@ -3,13 +3,16 @@
 #![targets("x86_64-linux")]
 
 mod deltas;
-mod policy;
+mod events;
 mod identities;
+mod items;
 mod models;
 mod wire;
 mod request;
 mod stream;
 
+use deltas::Tape;
+use items::Item;
 use std::os::linux;
 use wire::{same, Record};
 
@@ -78,48 +81,58 @@ fn send(out: &mut Record<'_>) -> bool {
 
 #[unconfined]
 fn dispatch(input: &mut Input, row: &mut [u8], out: &mut Record<'_>) -> bool {
-    let mut catalog = [0u8; 65536];
-    let size = match input.line(&mut catalog) { Some(n) => n, None => return false };
+    let catalog = &mut [0u8; 65536];
+    let size = match input.line(catalog) { Some(n) => n, None => return false };
     let len = match input.line(row) { Some(n) => n, None => return false };
     request::prepare(&catalog[..size], &row[..len], out) && send(out)
 }
 
 #[unconfined]
-fn main() -> u8 {
-    let mut input = Input { page: [0; 4096], pos: 0, end: 0 };
-    let mut row = [0u8; 65536];
-    let mut storage = [0u8; 131073];
-    let mut out = Record::new(&mut storage);
-    if !dispatch(&mut input, &mut row, &mut out) {
-        return 1;
-    }
-
-    let mut snapshots = [0u8; 65536];
-    let mut deltas = [0u8; 65536];
-    let mut state = stream::Stream::new(&mut snapshots, &mut deltas);
+fn relay(input: &mut Input, buffer: &mut [u8], out: &mut Record<'_>) -> u8 {
+    // The complete request is no longer live. Reuse its pages for stream
+    // records, persistent identities and interleaved text, not another copy.
+    out.len = 0;
+    let (row, rest) = buffer.split_at_mut(65536);
+    let (deltas, snapshots) = rest.split_at_mut(65536);
+    let prev = &mut [0u16; 65536];
+    let slots = &mut [Item::empty(); 64];
+    let tape = Tape::new(deltas, prev);
+    let mut state = stream::Stream::new(snapshots, tape, slots);
     let mut pending = false;
     loop {
-        let count = match input.line(&mut row) { Some(n) => n, None => return 2 };
+        let count = match input.line(row) { Some(n) => n, None => return 2 };
         let event = &row[..count];
         let sealed = same(event, b".");
         if count == 0 || sealed {
             // End of input by itself can also mean cancellation. Only a seal
             // followed immediately by EOF may release the staged terminal.
-            let eof = count == 0 || match input.line(&mut row) { Some(0) => true, _ => false };
-            if policy::release(pending, sealed, eof) && send(&mut out) {
+            let eof = count == 0 || match input.line(row) { Some(0) => true, _ => false };
+            if pending && sealed && eof && send(out) {
                 return 0;
             }
             return 2;
         }
-        match state.accept(pending, event, &mut out) {
+        match state.accept(pending, event, out) {
             stream::Step::Reject => return 3,
             stream::Step::Remember => {}
             stream::Step::Hold => pending = true,
             stream::Step::Forward => {
-                if !send(&mut out) {
+                if !send(out) {
                     return 4;
                 }
             }
         }
     }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut input = Input { page: [0; 4096], pos: 0, end: 0 };
+    let buffer = &mut [0u8; 262144];
+    let storage = &mut [0u8; 131073];
+    let mut out = Record::new(storage);
+    if !dispatch(&mut input, &mut buffer[..65536], &mut out) {
+        return 1;
+    }
+    relay(&mut input, buffer, &mut out)
 }
