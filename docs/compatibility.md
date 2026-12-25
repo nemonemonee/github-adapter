@@ -66,7 +66,8 @@ A rejected scope, route or model does not refresh the entry's recency.
 By default, eight requests can run at once, including streams until they close.
 Up to eight more can wait in arrival order for 250 ms before the adapter reads
 their bodies. A full queue or expired wait returns HTTP 429 with
-`error.code: local_concurrency_limit`. Health checks bypass the queue.
+`error.code: local_concurrency_limit` and `Retry-After: 1`. Health checks bypass
+the queue.
 
 An upstream HTTP 429 returns `error.code: rate_limit_exceeded` even if its error
 body is missing or unreadable. Later requests for that model see the remaining

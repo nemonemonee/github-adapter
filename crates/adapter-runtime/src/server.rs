@@ -78,11 +78,14 @@ impl Admission {
             return Ok(permit);
         }
         let overloaded = || {
-            AdapterError::new(
+            let mut error = AdapterError::new(
                 429,
                 "local_concurrency_limit",
                 "The local concurrency limit is reached.",
-            )
+            );
+            // Without a hint, Codex and Freehand end the turn instead of trying again.
+            error.retry_after = Some(1);
+            error
         };
         // Bound waiters before reading request bodies. Tokio queues permit
         // acquisitions FIFO and removes cancelled futures from that queue.

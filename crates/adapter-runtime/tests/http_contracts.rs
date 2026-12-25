@@ -399,7 +399,7 @@ async fn admission_is_bounded_but_health_remains_available() {
         .await
         .unwrap();
     assert_eq!(response.status().as_u16(), 429);
-    assert!(!response.headers().contains_key("retry-after"));
+    assert_eq!(response.headers()["retry-after"], "1");
     let error = response.json::<Value>().await.unwrap();
     assert_eq!(error["error"]["type"], "rate_limit_error");
     assert_eq!(error["error"]["code"], "local_concurrency_limit");
