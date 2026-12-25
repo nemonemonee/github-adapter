@@ -6,13 +6,12 @@ use reqwest::header::{ACCEPT, ACCEPT_ENCODING};
 
 fn remote_id(id: &str) -> Result<()> {
     if id.is_empty()
-        || id.len() > 256
         || id.chars().any(char::is_control)
         || id.contains('\\')
         || id.split('/').any(|part| matches!(part, "." | ".."))
     {
         return Err(AdapterError::invalid(
-            "A remote MAI response ID must be 1 to 256 bytes without controls, backslashes or dot segments.",
+            "A remote MAI response ID must be nonempty, without controls, backslashes or dot segments.",
         ));
     }
     Ok(())

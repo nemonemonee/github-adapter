@@ -2054,6 +2054,54 @@ async fn mai_published_opaque_ids_are_addressed_as_single_url_segments() {
 }
 
 #[tokio::test]
+async fn mai_long_opaque_response_ids_complete_and_remain_pollable() {
+    // MAI's response IDs can be far longer than 256 bytes.
+    let id = format!("{}+/{}==", "A".repeat(200), "b".repeat(216));
+    let remote = format!("/v1/responses/{}", id.replace('/', "%2F"));
+    let served = id.clone();
+    let fixture =
+        Fixture::start(
+            move |request, _| match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/") => Reply::json(json!({"message":"MAI LLM Proxy server is running"})),
+                ("GET", "/v1/models") => Reply::json(json!({"data":[{"id":"m"}]})),
+                ("POST", "/v1/responses") => Reply::sse(&[
+                    json!({"type": "response.completed", "response": response(&served, "done")}),
+                ]),
+                ("GET", path) if path == remote => Reply::json(response(&served, "done")),
+                _ => panic!("Unexpected MAI request {} {}", request.method, request.path),
+            },
+        )
+        .await;
+    let cache = CacheFile::new(&json!({"models":[{"slug":"m"}]}));
+    let backend = Backend::connect(
+        BackendConfig::Mai {
+            upstream: fixture.origin.to_string(),
+            models_cache: cache.path.clone(),
+        },
+        context(),
+    )
+    .await
+    .unwrap();
+    let events = backend
+        .clone()
+        .stream_responses(json!({"model":"m","input":"x","store":false}), context())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let completed = terminal_value(events.into_iter().next_back().unwrap()).unwrap();
+    assert_eq!(completed["id"], id);
+    assert_eq!(
+        backend
+            .response_history(&id, false, context())
+            .await
+            .unwrap()["status"],
+        "completed"
+    );
+}
+
+#[tokio::test]
 async fn mai_rejects_idless_pending_and_malformed_retrieved_resources() {
     for (retrieved, resource) in [
         (false, json!({"status":"queued","output":[]})),
@@ -2180,7 +2228,6 @@ async fn mai_cannot_publish_handles_that_its_own_polling_contract_rejects() {
         "a/../b".into(),
         "back\\slash".into(),
         "line\nfeed".into(),
-        "x".repeat(257),
     ] {
         let fixture = Fixture::start(move |request, _| match request.path.as_str() {
             "/" => Reply::json(json!({"message":"MAI LLM Proxy server is running"})),
