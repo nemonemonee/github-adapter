@@ -31,6 +31,8 @@ async fn offers_only_usable_personal_models_and_never_silently_substitutes() {
     hidden["name"] = json!("MAI Example");
     let mut unknown = model("unknown", true);
     unknown["capabilities"]["supports"]["reasoning_effort"] = Value::Null;
+    let mut smaller = worker("smaller", true, json!(["ultra", "high"]));
+    smaller["capabilities"]["limits"]["max_prompt_tokens"] = json!(24_000);
     let (fixture, backend) = github_for(
         Profile::Freehand,
         vec![
@@ -41,7 +43,7 @@ async fn offers_only_usable_personal_models_and_never_silently_substitutes() {
             unknown,
             without_tools,
             astra(),
-            worker("smaller", true, json!(["ultra", "high"])),
+            smaller,
         ],
         |_, _| panic!("a rejected request reached inference"),
     )
@@ -58,6 +60,8 @@ async fn offers_only_usable_personal_models_and_never_silently_substitutes() {
     assert_eq!(catalog["models"][0]["default_reasoning_level"], "max");
     assert_eq!(catalog["models"][1]["default_reasoning_level"], "high");
     assert_eq!(catalog["models"][0]["context_window"], 32_000);
+    // Freehand compacts just below this number, so it has to fit in one prompt.
+    assert_eq!(catalog["models"][1]["context_window"], 24_000);
     for body in [
         json!({"model":ASTRA,"input":"x","store":true}),
         json!({"model":ASTRA,"input":"x","previous_response_id":"other-session"}),

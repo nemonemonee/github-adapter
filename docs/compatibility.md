@@ -25,7 +25,9 @@ levels, including after catalog refresh. A model must
 advertise native Responses, tool calls and a shared reasoning level. There is no
 Chat translation fallback. Requests for parallel calls are downgraded to serial
 when parallel support is not advertised. Context and effort settings belong to
-each model, so switching models does not reuse the first model's window.
+each model, so switching models does not reuse the first model's window. The
+window is the model's prompt limit where that is smaller than its context, since
+Freehand compacts just below the number it is given.
 
 Freehand owns the transcript. Omitted `store` means `false`; `store: true` and
 `previous_response_id` are rejected. Replay input items, including tool results,

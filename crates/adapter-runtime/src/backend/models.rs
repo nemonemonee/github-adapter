@@ -324,11 +324,14 @@ fn freehand(model: &mut Model) -> Option<Value> {
     levels.retain(|level| EFFORTS.contains(&level.as_str()));
     levels.sort_unstable_by_key(|level| EFFORTS.iter().position(|known| level == known));
     let effort = levels.last()?;
+    // Freehand sends a transcript that fills this window up to a small reserve.
+    // Copilot can accept less in one prompt than the model's whole context.
+    let window = model.context.into_iter().chain(model.prompt_limit).min();
     Some(json!({
         "slug": model.id,
         "display_name": format!("{} (Personal GitHub)", model.name),
         "visibility": "list",
-        "context_window": model.context,
+        "context_window": window,
         "default_reasoning_level": effort,
         "supported_reasoning_levels": levels.iter().map(|e| json!({"effort":e})).collect::<Vec<_>>(),
         "supports_parallel_tool_calls": model.supports_parallel(),
