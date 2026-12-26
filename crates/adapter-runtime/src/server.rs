@@ -216,7 +216,17 @@ pub async fn serve(
     Ok(())
 }
 
-fn error_response(error: AdapterError, anthropic: bool) -> Response {
+fn error_response(mut error: AdapterError, anthropic: bool) -> Response {
+    // An accepted reply can still be refused for good. Claude Code repeats a 502
+    // ten times, with the whole prompt, but not a 400.
+    if error.status == 502
+        && matches!(
+            error.code.as_str(),
+            "context_length_exceeded" | "insufficient_quota" | "invalid_prompt"
+        )
+    {
+        error.status = 400;
+    }
     let status = match StatusCode::from_u16(error.status) {
         Ok(status) if status.is_client_error() || status.is_server_error() => status,
         _ => {
@@ -625,7 +635,7 @@ impl OutgoingEvents {
         } else {
             json!({
                 "type": "error", "code": error.code, "message": error.message,
-                "error": {"type": "api_error", "message": error.message},
+                "error": {"type": "api_error", "code": error.code, "message": error.message},
             })
         };
         let next = self.sequence.map_or(Some(0), |last| last.checked_add(1));
@@ -721,7 +731,7 @@ mod tests {
         use adapter_protocol::sse::SseEvent;
         for (responses, kind, cause) in [
             (true, "response.failed", "/response/error"),
-            (false, "error", ""),
+            (false, "error", "/error"),
         ] {
             let created =
                 json!({"type":"response.created","sequence_number":4,"response":{"id":"resp"}});

@@ -64,14 +64,21 @@ A rejected scope, route or model does not refresh the entry's recency.
 
 ## Failures
 
-A request that the upstream refuses gets an HTTP error. Once the upstream has
-accepted a Responses stream, any failure ends it with one `response.failed`,
-even before the first event: Codex repeats an HTTP 502 far more often. A
-Chat stream ends with one `error` event. Each failure carries the upstream's own
-code and message where it sent them. Codex and Freehand use the code to tell a
-full context or a spent quota, which another try cannot fix, from a dropped
-connection. They know a full context only as `context_length_exceeded`, so
-Copilot's `model_max_prompt_tokens_exceeded` becomes that.
+A request that the upstream refuses gets an HTTP error. Once the upstream answers
+with a Responses event stream, any failure ends it with one `response.failed`,
+even before the first event: Codex repeats an HTTP 502 far more often. A Chat
+stream that has begun ends with one `error` event. Before that, and always on
+Anthropic Messages, a failure is an HTTP error.
+
+Each failure carries the upstream's own code and message where it sent them.
+Codex and Freehand use the code to tell what another try cannot fix, such as a
+full context, from a dropped connection. They know a full context only as
+`context_length_exceeded`, so Copilot's `model_max_prompt_tokens_exceeded`
+becomes that.
+
+Claude Code goes by the status and repeats a 502 ten times. A full context, a
+spent quota or a refused prompt is therefore an HTTP 400, even if the upstream
+had accepted the request first.
 
 ## Backpressure
 

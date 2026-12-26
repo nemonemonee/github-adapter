@@ -1224,28 +1224,51 @@ async fn malformed_rate_limit_bodies_keep_hints_and_valid_details_are_redacted()
 }
 
 #[tokio::test]
-async fn a_translated_chat_failure_keeps_the_upstream_code_and_message() {
-    for streaming in [false, true] {
-        let (_fixture, backend) = github(vec![model("m", false)], move |_, _| {
-            let failure = json!({"error":{"code":"quota_exceeded","message":"No quota left."}});
-            if streaming {
-                Reply::sse(&[failure])
-            } else {
-                Reply::json(failure)
-            }
-        })
-        .await;
-        let request = json!({"model":"m","input":"x"});
-        let error = if streaming {
-            let stream = backend.clone().stream_responses(request, context());
-            let events = stream.await.unwrap().try_collect::<Vec<_>>();
-            events.await.unwrap_err()
-        } else {
-            let answer = backend.complete_responses(request, context());
-            answer.await.unwrap_err()
-        };
-        assert_eq!((error.status, error.code.as_str()), (502, "quota_exceeded"));
-        assert_eq!(error.message, "No quota left.");
+async fn a_failed_reply_keeps_the_upstream_code_and_message_on_every_route() {
+    let ask = json!({"model":"m","input":"x"});
+    let chat = json!({"model":"m","messages":[{"role":"user","content":"x"}]});
+    let full = "model_max_prompt_tokens_exceeded";
+    for (native, direct, upstream, code) in [
+        (true, false, full, "context_length_exceeded"),
+        (false, false, full, "context_length_exceeded"),
+        (false, true, full, "context_length_exceeded"),
+        (false, false, "quota_exceeded", "quota_exceeded"),
+    ] {
+        for streaming in [false, true] {
+            let (_fixture, backend) = github(vec![model("m", native)], move |_, _| {
+                let error = json!({"code":upstream,"message":"The reason."});
+                let failed = json!({"id":"r","status":"failed","output":[],"error":error});
+                let reply = match (native, streaming) {
+                    (true, true) => json!({"type":"response.failed","response":failed}),
+                    (true, false) => failed,
+                    (false, _) => json!({"error":error}),
+                };
+                if streaming {
+                    Reply::sse(&[reply])
+                } else {
+                    Reply::json(reply)
+                }
+            })
+            .await;
+            let error = match (direct, streaming) {
+                (true, false) => backend.complete_chat(chat.clone(), context()).await.err(),
+                (false, false) => {
+                    let answer = backend.complete_responses(ask.clone(), context());
+                    answer.await.err()
+                }
+                (true, true) => {
+                    let stream = backend.stream_chat(chat.clone(), context()).await;
+                    stream.unwrap().try_collect::<Vec<_>>().await.err()
+                }
+                (false, true) => {
+                    let stream = backend.stream_responses(ask.clone(), context()).await;
+                    stream.unwrap().try_collect::<Vec<_>>().await.err()
+                }
+            };
+            let error = error.unwrap();
+            assert_eq!((error.status, error.code.as_str()), (502, code));
+            assert_eq!(error.message, "The reason.");
+        }
     }
 }
 

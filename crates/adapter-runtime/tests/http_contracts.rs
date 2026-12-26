@@ -193,17 +193,25 @@ async fn upstream_request(mut stream: TcpStream, state: Arc<FixtureState>) {
                 }
                 return;
             }
-            if request["input"] == "refused-stream" {
-                let events = [
-                    json!({"type": "response.created", "sequence_number": 0, "response": {"id": "refused", "status": "in_progress", "output": []}}),
-                    json!({"type": "response.failed", "sequence_number": 1, "response": {"id": "refused", "status": "failed", "output": [],
-                        "error": {"code": "model_max_prompt_tokens_exceeded", "message": "The prompt is too long."}}}),
-                ];
-                let bytes = events
-                    .iter()
-                    .map(|event| format!("data: {event}\n\n"))
-                    .collect::<String>();
-                send(&mut stream, bytes.as_bytes(), "text/event-stream").await;
+            if request["input"] == "refused" || request["input"] == "failed" {
+                let error = json!({"code": "model_max_prompt_tokens_exceeded", "message": "The prompt is too long."});
+                let failed =
+                    json!({"id": "failed", "status": "failed", "output": [], "error": error});
+                if request["stream"] == true {
+                    let event = json!({"type": "response.failed", "sequence_number": 1, "response": failed});
+                    let event = format!("data: {event}\n\n");
+                    send(&mut stream, event.as_bytes(), "text/event-stream").await;
+                } else if request["input"] == "failed" {
+                    let body = failed.to_string();
+                    send(&mut stream, body.as_bytes(), "application/json").await;
+                } else {
+                    let body = json!({"error": error}).to_string();
+                    let reply = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
                 return;
             }
             let item = json!({"id": format!("item-{count}"), "type": "message", "role": "assistant", "status": "completed",
@@ -312,15 +320,24 @@ async fn native_http_json_sse_history_and_credentials_keep_the_same_contract() {
 }
 
 #[tokio::test]
-async fn a_refused_responses_stream_ends_with_the_upstream_code_and_message() {
+async fn a_refusal_reaches_the_client_with_the_upstream_code_and_message() {
     let fixture = Fixture::new(ServerOptions::default()).await;
-    let response = fixture
-        .client
-        .post(format!("{}/v1/responses", fixture.endpoint))
-        .json(&json!({"model": "fixture-model", "input": "refused-stream", "stream": true}))
-        .send()
-        .await
-        .unwrap();
+    let ask = async |input: &str, stream: bool| {
+        let request = json!({"model": "fixture-model", "input": input, "stream": stream});
+        let post = fixture
+            .client
+            .post(format!("{}/v1/responses", fixture.endpoint));
+        post.json(&request).send().await.unwrap()
+    };
+    // Before the upstream accepts the request, and after.
+    for input in ["refused", "failed"] {
+        let response = ask(input, false).await;
+        assert_eq!(response.status().as_u16(), 400, "{input}");
+        let error = response.json::<Value>().await.unwrap()["error"].take();
+        assert_eq!(error["code"], "context_length_exceeded");
+        assert_eq!(error["message"], "The prompt is too long.");
+    }
+    let response = ask("failed", true).await;
     assert_eq!(response.status().as_u16(), 200);
     let body = response.text().await.unwrap();
     let events = body.trim_end().split("\n\n").collect::<Vec<_>>();
