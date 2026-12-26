@@ -12,8 +12,7 @@ use url::Url;
 
 use crate::config::Client;
 
-pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-pub(super) const MANUAL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_UPSTREAM: &str = "http://127.0.0.1:5000";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -400,6 +399,6 @@ where
         claude_settings: raw.claude_settings,
         backup_dir: raw.backup_dir,
         preferred_models,
-        probe_timeout: raw.probe_timeout.unwrap_or(DEFAULT_PROBE_TIMEOUT),
+        probe_timeout: raw.probe_timeout.unwrap_or(PROVIDER_TIMEOUT),
     })))
 }

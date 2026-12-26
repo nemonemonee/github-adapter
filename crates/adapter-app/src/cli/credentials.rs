@@ -8,7 +8,7 @@ use adapter_runtime::selection::Provider;
 use serde_json::json as value;
 use tokio_util::sync::CancellationToken;
 
-use super::options::{Command, MANUAL_TIMEOUT, Options};
+use super::options::{Command, Options, PROVIDER_TIMEOUT};
 use super::services::{Output, Services, cancelled, safe_text};
 
 pub const CREDENTIAL_SERVICE: &str = "MAI Adapter";
@@ -181,7 +181,7 @@ pub(super) async fn account_command<S: Services>(
         }
         Command::Account => {
             let context =
-                RequestContext::with_cancellation(MANUAL_TIMEOUT, cancellation.child_token())?;
+                RequestContext::with_cancellation(PROVIDER_TIMEOUT, cancellation.child_token())?;
             match personal_credential(services, options.github_account.as_deref(), &context).await {
                 Ok((credential, source)) => {
                     services.output(
@@ -223,8 +223,10 @@ pub(super) async fn account_command<S: Services>(
             }
             let credential = if options.token_login {
                 let token = services.hidden_token().await?;
-                let context =
-                    RequestContext::with_cancellation(MANUAL_TIMEOUT, cancellation.child_token())?;
+                let context = RequestContext::with_cancellation(
+                    PROVIDER_TIMEOUT,
+                    cancellation.child_token(),
+                )?;
                 services
                     .verify(token.clone(), options.github_account.clone(), context)
                     .await
@@ -246,7 +248,7 @@ pub(super) async fn account_command<S: Services>(
             };
             expected_login(&credential, options.github_account.as_deref())?;
             let context =
-                RequestContext::with_cancellation(MANUAL_TIMEOUT, cancellation.child_token())?;
+                RequestContext::with_cancellation(PROVIDER_TIMEOUT, cancellation.child_token())?;
             let backend = context
                 .bounded(services.connect(
                     BackendConfig::Github {

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use adapter_app::cli::{
     self, CLIENT_ID_ENV, CREDENTIAL_SERVICE, CREDENTIAL_USER, Clients, Command, DEFAULT_CLIENT_ID,
-    DEFAULT_PROBE_TIMEOUT, LEGACY_CLIENT_ID_ENV, LEGACY_TOKEN_ENV, Launch, NativeServices, Options,
-    Output, Parsed, ProviderMode, Services, TOKEN_ENV,
+    LEGACY_CLIENT_ID_ENV, LEGACY_TOKEN_ENV, Launch, NativeServices, Options, Output, Parsed,
+    ProviderMode, Services, TOKEN_ENV,
 };
 use adapter_app::config::ClientPaths;
 use adapter_app::desktop::DesktopApp;
@@ -589,7 +589,8 @@ fn no_arguments_choose_auto_but_explicit_selectors_remain_manual() {
     assert!(options.setup);
     assert_eq!(options.launch, Some(Launch::Codex));
     assert_eq!(options.clients, Clients::Codex);
-    assert_eq!(options.probe_timeout, DEFAULT_PROBE_TIMEOUT);
+    // A slow connection needs as long here as in the modes that name their provider.
+    assert_eq!(options.probe_timeout, Duration::from_secs(30));
     let newest_first = ["gpt-6.3-astra", "gpt-6-astra", "gpt-5.6-sol"];
     assert_eq!(options.preferred_models, newest_first);
     assert_eq!(parsed(&["freehand"]).preferred_models, newest_first);

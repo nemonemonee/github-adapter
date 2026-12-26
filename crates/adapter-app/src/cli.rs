@@ -28,9 +28,7 @@ pub use self::credentials::{
 pub use self::discovery::compatible_reasoning_effort;
 pub(crate) use self::native::read_hidden_secret;
 pub use self::native::{ConnectedBackend, NativeServices};
-pub use self::options::{
-    Clients, Command, DEFAULT_PROBE_TIMEOUT, Launch, Options, Parsed, ProviderMode, parse_from,
-};
+pub use self::options::{Clients, Command, Launch, Options, Parsed, ProviderMode, parse_from};
 pub use self::readiness::endpoint;
 pub use self::services::{Output, Services, error_exit_code, error_text};
 

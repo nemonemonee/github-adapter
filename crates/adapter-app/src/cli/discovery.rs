@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::credentials::{personal_credential, redact_error};
-use super::options::{Command, MANUAL_TIMEOUT, Options, ProviderMode};
+use super::options::{Command, Options, PROVIDER_TIMEOUT, ProviderMode};
 use super::services::{Output, Services, cancelled, safe_text};
 
 pub(super) struct Ready<B> {
@@ -249,7 +249,7 @@ pub(super) async fn select_backend<S: Services>(
             _ => Provider::Github,
         };
         let context =
-            RequestContext::with_cancellation(MANUAL_TIMEOUT, cancellation.child_token())?;
+            RequestContext::with_cancellation(PROVIDER_TIMEOUT, cancellation.child_token())?;
         return Ok(Selected {
             ready: discover(services, options, provider, context).await?,
             model: None,

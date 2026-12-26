@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::credentials::{CREDENTIAL_SERVICE, CREDENTIAL_USER, redact, redact_error};
-use super::options::{MANUAL_TIMEOUT, Options};
+use super::options::{Options, PROVIDER_TIMEOUT};
 use super::services::{Output, Services, cancelled, safe_text};
 use crate::config::{self, Client, ClientPaths};
 use crate::desktop::{self, DesktopApp};
@@ -155,7 +155,7 @@ impl Services for NativeServices {
     ) -> BoxFuture<'_, Result<Credential>> {
         Box::pin(async move {
             let begin =
-                RequestContext::with_cancellation(MANUAL_TIMEOUT, cancellation.child_token())?;
+                RequestContext::with_cancellation(PROVIDER_TIMEOUT, cancellation.child_token())?;
             let authorization = auth::begin_device_login(&client_id, &begin).await?;
             self.output(Output::Standard, &format!("Open {}\nEnter code: {}\nChoose your personal GitHub account. Waiting for authorization...",
                 safe_text(&authorization.verification_uri), safe_text(&authorization.user_code)))?;
