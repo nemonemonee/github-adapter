@@ -76,8 +76,15 @@ fn content_block(value: &Value, role: &str) -> Result<()> {
         }
         Some("tool_result") if role == "user" => {
             nonempty(field(block, "tool_use_id"), "tool_result tool_use_id")?;
-            if let Some(content) = block.get("content") {
-                text_blocks(content, "tool_result content")?;
+            if let Some(content) = block.get("content").filter(|content| !content.is_string()) {
+                for part in array(content, "tool_result content")? {
+                    if part["type"] != "text" && part["type"] != "image" {
+                        return Err(AdapterError::invalid(
+                            "tool_result content must be text or images.",
+                        ));
+                    }
+                    content_block(part, role)?;
+                }
             }
             if let Some(is_error) = block.get("is_error") {
                 boolean(is_error, "tool_result is_error")?;
@@ -292,6 +299,78 @@ fn legacy_source_string<'a>(source: &'a Object, key: &str, default: &'a str) -> 
     }
 }
 
+/// A text, picture or document block in Responses form, if it has one.
+fn input_part(block: &Object, role: &Value) -> Result<Option<Value>> {
+    let empty = json!({});
+    let source = block.get("source").unwrap_or(&empty);
+    Ok(match field(block, "type").as_str() {
+        Some("text") => {
+            let text = match block.get("text") {
+                Some(value) => string(value, "text block text")?,
+                None => "",
+            };
+            Some(json!({"type": "input_text", "text": text}))
+        }
+        Some("image") if role == "user" => {
+            let source = object(source, "image source")?;
+            match field(source, "type").as_str() {
+                Some("base64") => Some(json!({
+                    "type": "input_image",
+                    "image_url": format!(
+                        "data:{};base64,{}",
+                        legacy_source_string(source, "media_type", "image/png")?,
+                        legacy_source_string(source, "data", "")?,
+                    ),
+                })),
+                Some("url") => Some(json!({
+                    "type": "input_image",
+                    "image_url": legacy_source_string(source, "url", "")?,
+                })),
+                _ => None,
+            }
+        }
+        Some("document") if role == "user" => {
+            let source = object(source, "document source")?;
+            if field(source, "type") != "base64" {
+                return Ok(None);
+            }
+            Some(json!({
+                "type": "input_file",
+                "file_data": format!(
+                    "data:{};base64,{}",
+                    legacy_source_string(source, "media_type", "application/pdf")?,
+                    legacy_source_string(source, "data", "")?,
+                ),
+                "filename": block.get("title").cloned().unwrap_or_else(|| json!("document.pdf")),
+            }))
+        }
+        _ => None,
+    })
+}
+
+/// Text alone is one string; with a picture in it, the result is a list in the tool's own order.
+fn tool_output(block: &Object, role: &Value) -> Result<Value> {
+    let content = field(block, "content");
+    let failed = truthy(field(block, "is_error"));
+    let mut parts = Vec::new();
+    let blocks = content.as_array().into_iter().flatten();
+    for part in blocks.filter_map(Value::as_object) {
+        parts.extend(input_part(part, role)?);
+    }
+    if parts.iter().all(|part| part["type"] == "input_text") {
+        let text = anthropic_text(content)?;
+        return Ok(json!(if failed {
+            format!("Error: {text}")
+        } else {
+            text
+        }));
+    }
+    if failed {
+        parts.insert(0, json!({"type": "input_text", "text": "Error:"}));
+    }
+    Ok(Value::Array(parts))
+}
+
 fn responses_input(payload: &Object) -> Result<Vec<Value>> {
     let mut items = Vec::new();
     let Some(messages) = payload.get("messages") else {
@@ -316,47 +395,6 @@ fn responses_input(payload: &Object) -> Result<Vec<Value>> {
                 continue;
             };
             match field(block, "type").as_str() {
-                Some("text") => {
-                    let text = match block.get("text") {
-                        Some(value) => string(value, "text block text")?,
-                        None => "",
-                    };
-                    pending.push(json!({"type": "input_text", "text": text}));
-                }
-                Some("image") if role == "user" => {
-                    let empty = json!({});
-                    let source = object(block.get("source").unwrap_or(&empty), "image source")?;
-                    match field(source, "type").as_str() {
-                        Some("base64") => pending.push(json!({
-                            "type": "input_image",
-                            "image_url": format!(
-                                "data:{};base64,{}",
-                                legacy_source_string(source, "media_type", "image/png")?,
-                                legacy_source_string(source, "data", "")?,
-                            ),
-                        })),
-                        Some("url") => pending.push(json!({
-                            "type": "input_image",
-                            "image_url": legacy_source_string(source, "url", "")?,
-                        })),
-                        _ => {}
-                    }
-                }
-                Some("document") if role == "user" => {
-                    let empty = json!({});
-                    let source = object(block.get("source").unwrap_or(&empty), "document source")?;
-                    if field(source, "type") == "base64" {
-                        pending.push(json!({
-                            "type": "input_file",
-                            "file_data": format!(
-                                "data:{};base64,{}",
-                                legacy_source_string(source, "media_type", "application/pdf")?,
-                                legacy_source_string(source, "data", "")?,
-                            ),
-                            "filename": block.get("title").cloned().unwrap_or_else(|| json!("document.pdf")),
-                        }));
-                    }
-                }
                 Some("tool_use") if role == "assistant" => {
                     flush_pending(&mut items, &mut pending, role)?;
                     let empty = json!({});
@@ -371,17 +409,13 @@ fn responses_input(payload: &Object) -> Result<Vec<Value>> {
                 }
                 Some("tool_result") if role == "user" => {
                     flush_pending(&mut items, &mut pending, role)?;
-                    let mut output = anthropic_text(field(block, "content"))?;
-                    if truthy(field(block, "is_error")) {
-                        output = format!("Error: {output}");
-                    }
                     items.push(json!({
                         "type": "function_call_output",
                         "call_id": nonempty(field(block, "tool_use_id"), "tool_result tool_use_id")?,
-                        "output": output,
+                        "output": tool_output(block, role)?,
                     }));
                 }
-                _ => {}
+                _ => pending.extend(input_part(block, role)?),
             }
         }
         flush_pending(&mut items, &mut pending, role)?;

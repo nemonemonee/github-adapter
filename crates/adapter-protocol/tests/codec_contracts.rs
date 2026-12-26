@@ -1876,6 +1876,41 @@ mod stream_and_anthropic {
     }
 
     #[test]
+    fn a_picture_a_tool_returned_reaches_the_model_in_that_tools_result() {
+        let translate = |result: Value| {
+            let payload = json!({"messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "Read", "input": {}}]},
+                {"role": "user", "content": [result]},
+            ]});
+            anthropic::validate_request(&payload).unwrap();
+            anthropic::to_responses(&payload, "native", None, None).unwrap()
+        };
+        let picture = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}});
+        let sent = json!({"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U="});
+        let request = translate(
+            json!({"type": "tool_result", "tool_use_id": "a", "content": [
+                {"type": "text", "text": "Page 1"}, picture, {"type": "text", "text": "Page 2"}, picture,
+            ]}),
+        );
+        assert_eq!(
+            request["input"][1],
+            json!({"type": "function_call_output", "call_id": "a", "output": [
+                {"type": "input_text", "text": "Page 1"}, sent, {"type": "input_text", "text": "Page 2"}, sent,
+            ]})
+        );
+        // Chat has no place for it, and says so instead of dropping it.
+        assert_error(responses_to_chat(&request, false), 400);
+
+        let failed = translate(json!({
+            "type": "tool_result", "tool_use_id": "a", "is_error": true, "content": [picture],
+        }));
+        assert_eq!(
+            failed["input"][1]["output"],
+            json!([{"type": "input_text", "text": "Error:"}, sent])
+        );
+    }
+
+    #[test]
     fn anthropic_parallel_tool_history_can_continue_through_chat_without_losing_calls() {
         let payload = json!({"messages": [
             {"role": "user", "content": "Look up."},
@@ -2089,6 +2124,10 @@ mod stream_and_anthropic {
             (
                 "messages",
                 json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": [{"type": "image"}]}]}]),
+            ),
+            (
+                "messages",
+                json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": [{"type": "tool_reference", "tool_name": "f"}]}]}]),
             ),
             (
                 "messages",

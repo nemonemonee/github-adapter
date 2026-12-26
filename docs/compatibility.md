@@ -11,7 +11,7 @@ come from the selected account's live catalog.
 | Responses continuation | Process-local bounded history, scoped to account/model/route |
 | Compaction | Genuine encrypted upstream compaction for compatible Responses models |
 | Chat Completions | Supported text, images and function-tool history |
-| Anthropic Messages | Supported text, attachments, named tools, text tool results and system messages between turns |
+| Anthropic Messages | Supported text, attachments, named tools, tool results with text and images, and system messages between turns |
 | Anthropic streaming | Buffered until complete authoritative usage is available |
 | Models | Account-filtered catalog; only advertised capabilities/efforts |
 | Fast | Exact eligible upstream `MODEL-fast` variant for priority requests |
