@@ -81,19 +81,25 @@ class Worker(unittest.TestCase):
         self.exchange(3)
 
     def test_answer_keeps_what_was_announced(self):
-        _, message, call = self.items
+        reason, message, call = self.items
         created, final = self.events[0], self.events[-1]
         refusal = dict(message, content=[{'type': 'refusal', 'refusal': 'Yes.'}])
+        thought = dict(reason, summary=[{'type': 'summary_text', 'text': 'Yes.'}])
+        text = {'item_id': 'msg', 'output_index': 0, 'content_index': 0}
         for name, live, output in [
-            ('renamed tool', {'type': 'response.output_item.added', 'output_index': 0,
-                              'item': dict(call, name='other', arguments='')}, [call]),
-            ('missing item', dict(created, response=dict(created['response'], output=[message])), []),
-            ('changed refusal', {'type': 'response.refusal.delta', 'item_id': 'msg', 'output_index': 0,
-                                 'content_index': 0, 'delta': 'No.'}, [refusal]),
+            ('renamed tool', [{'type': 'response.output_item.added', 'output_index': 0,
+                               'item': dict(call, name='other', arguments='')}], [call]),
+            ('missing item', [dict(created, response=dict(created['response'], output=[message]))], []),
+            ('changed refusal', [dict(text, type='response.refusal.delta', delta='No.')], [refusal]),
+            ('changed reasoning', [{'type': 'response.reasoning_summary_text.delta', 'item_id': 'rs',
+                                    'output_index': 0, 'summary_index': 0, 'delta': 'No.'}], [thought]),
+            ('reported failure', [{'type': 'response.failed', 'response': created['response']}], [call]),
+            ('text after its end', [dict(text, type='response.output_text.done', text='Looking up.'),
+                                    dict(text, type='response.output_text.delta', delta='')], [message]),
         ]:
             with self.subTest(name):
                 final['response']['output'] = output
-                self.events = [live, final]
+                self.events = [*live, final]
                 self.exchange(3)
 
     def test_valid_replies_are_not_refused(self):

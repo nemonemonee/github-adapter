@@ -66,6 +66,9 @@ adapter's Rust on 2026-12-25. Both gave the same result on 231 fixed cases and o
 1,455 of 1,464 randomly damaged replies. The worker accepted nothing that Rust
 refuses. The other nine are all malformed: it refused three that Rust accepts, and
 passed on six envelopes with a damaged `type` without setting `store` to `false`.
+Another 136 damaged replies were left out because an item or response ID had
+changed, and IDs are for the host to resolve. The reference build ran the fixed
+cases; the damaged replies ran through a native build of the same source.
 
 ## Contract of the experiment
 
@@ -84,9 +87,10 @@ a parser for untrusted JSON or arbitrary SSE bytes.
 | Truncation, a second terminal or a conflicting fragment | No success terminal; earlier live events may already be visible |
 
 The host must read while writing, enforce a deadline and treat nonzero exit as
-failure. Exit `1` means dispatch did not complete, `2` an unconfirmed end,
-`3` an event or capacity failure, and `4` a failed live write. The worker does
-not retry. A successful write is not a client delivery acknowledgement.
+failure. Exit `1` means dispatch did not complete, `2` an unconfirmed end or a
+record that is too long, `3` an event or capacity failure, and `4` a failed live
+write. The worker does not retry. A successful write is not a client delivery
+acknowledgement.
 
 [Selection](src/models.rt) requires an exact eligible ID. [Request mapping](src/request.rt)
 removes local control fields, filters unsupported hints and image tools, clamps
