@@ -16606,9 +16606,9 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 
 ========================================================================
-mio 1.2.3
+mio 1.2.4
 Declared license: MIT
-Source: https://crates.io/crates/mio/1.2.3
+Source: https://crates.io/crates/mio/1.2.4
 
 --- LICENSE ---
 Copyright (c) 2014 Carl Lerche and other MIO contributors
