@@ -113,8 +113,9 @@ without one, and Freehand shows the wait and can stop it.
   `reasoning.encrypted_content`, other hints and input items keep their usual handling.
 - Chat translation requires complete tool call/result history. Unsupported encrypted
   state, hosted tools and message content fail rather than being silently discarded.
-- Claude-specific thinking budgets/history, non-text tool results, token-count
-  endpoints and service-tier selection are not emulated.
+- Claude-specific thinking budgets/history, token-count endpoints, service-tier
+  selection and tool results other than text and images are not emulated. An image
+  in a tool result needs a model with native Responses.
 - Unknown usage remains unknown. Malformed usage needed for a Claude response fails.
 - A selected provider/account remains fixed for the process. Inference errors do
   not cause account/provider failover.

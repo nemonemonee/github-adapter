@@ -33,6 +33,20 @@ Keychain round trip and verification of an installed Codex app on a receiving Ma
 [Test builds](https://github.com/nemonemonee/github-adapter/actions/workflows/verify.yml)
 provide preview packages after successful runs.
 
+## Live checks
+
+On one Windows ARM64 computer, on 2026-12-26 and 27, with the current source:
+
+| Check | Result |
+|---|---|
+| Update from 0.1.2, starts from the shortcut (one of them on a fully loaded computer), Quit, and a killed desktop host | Codex settings back byte for byte each time |
+| GitHub: model list, Codex 0.180 and Claude Code 2.1.220 with a tool call, a follow-up and a picture, compaction, a prompt over the limit | Passed |
+| The same through an MAI proxy | Passed |
+| Freehand 0.1.6, a cold start and a relaunch: its own `check`, a tool call, a model switch within a session | Passed |
+
+Still open there: sign-in and logout, and sleep and resume. No live check has run
+on Windows x64 or on a Mac.
+
 ## Before a stable release
 
 - Receiving-computer installation and updates on each intended platform.
