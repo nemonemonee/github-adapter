@@ -2023,6 +2023,33 @@ mod stream_and_anthropic {
     }
 
     #[test]
+    fn anthropic_system_messages_keep_their_role_and_place_between_turns() {
+        let mut payload = anthropic_request();
+        payload["messages"] = json!([
+            {"role": "user", "content": [{"type": "text", "text": "Hi."}]},
+            {"role": "system", "content": [{"type": "text", "text": "Two agents are available."}]},
+            {"role": "assistant", "content": "Hello."},
+            {"role": "system", "content": "One agent is available."},
+            {"role": "user", "content": "Go on."},
+        ]);
+        anthropic::validate_request(&payload).unwrap();
+        let request = anthropic::to_responses(&payload, "m", None, None).unwrap();
+        assert_eq!(
+            request["input"],
+            json!([
+                {"role": "user", "content": "Hi."},
+                {"role": "system", "content": "Two agents are available."},
+                {"role": "assistant", "content": "Hello."},
+                {"role": "system", "content": "One agent is available."},
+                {"role": "user", "content": "Go on."},
+            ])
+        );
+        payload["messages"][1]["content"][0] = json!({"type": "image", "source": {
+            "type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}});
+        assert_error(anthropic::validate_request(&payload), 400);
+    }
+
+    #[test]
     fn anthropic_invalid_and_unrepresentable_requests_are_explicit_errors() {
         for payload in [
             Value::Null,

@@ -129,7 +129,7 @@ pub fn validate_request(payload: &Value) -> Result<Value> {
         let message = object(message, "Anthropic message")?;
         let role = one_of(
             field(message, "role"),
-            &["user", "assistant"],
+            &["user", "assistant", "system"],
             "Anthropic message role",
         )?;
         let content = field(message, "content");
