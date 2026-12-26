@@ -400,7 +400,7 @@ pub fn claim_desktop(
     match runtime.block_on(client.request(&specification.request())) {
         Ok(response) => {
             return Ok(DesktopClaim::Reused(
-                runtime.block_on(client.wait_result(response, limits.attach))?,
+                runtime.block_on(client.wait_result(response, limits.outcome()))?,
             ));
         }
         Err(error) if error.code == "host_not_running" => {}
@@ -409,7 +409,7 @@ pub fn claim_desktop(
     let _guard = start_guard(&endpoint, limits.request)?;
     match runtime.block_on(client.request(&specification.request())) {
         Ok(response) => Ok(DesktopClaim::Reused(
-            runtime.block_on(client.wait_result(response, limits.attach))?,
+            runtime.block_on(client.wait_result(response, limits.outcome()))?,
         )),
         Err(error) if error.code == "host_not_running" => {
             clear_stale(&endpoint)?;
@@ -430,13 +430,17 @@ pub fn start_with(
         let client = Client::new(endpoint.clone(), limits);
         let request = specification.request();
         match runtime.block_on(client.request(&request)) {
-            Ok(response) => return runtime.block_on(client.wait_result(response, limits.attach)),
+            Ok(response) => {
+                return runtime.block_on(client.wait_result(response, limits.outcome()));
+            }
             Err(error) if error.code == "host_not_running" => {}
             Err(error) => return Err(error),
         }
         let _guard = start_guard(&endpoint, limits.request)?;
         match runtime.block_on(client.request(&request)) {
-            Ok(response) => return runtime.block_on(client.wait_result(response, limits.attach)),
+            Ok(response) => {
+                return runtime.block_on(client.wait_result(response, limits.outcome()));
+            }
             Err(error) if error.code == "host_not_running" => {}
             Err(error) => return Err(error),
         }
@@ -446,10 +450,7 @@ pub fn start_with(
         loop {
             match runtime.block_on(client.request(&request)) {
                 Ok(response) => {
-                    return runtime.block_on(client.wait_result(
-                        response,
-                        deadline.saturating_duration_since(Instant::now()),
-                    ));
+                    return runtime.block_on(client.wait_result(response, limits.outcome()));
                 }
                 Err(error) if error.code == "host_not_running" => {}
                 Err(error) => return Err(error),

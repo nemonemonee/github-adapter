@@ -897,6 +897,64 @@ fn one_hundred_direct_desktop_and_cli_starts_share_one_startup_transaction() {
     }
 }
 
+#[test]
+fn a_second_start_or_click_waits_for_the_outcome_of_a_slow_start() {
+    let budgets = Limits {
+        attach: Duration::from_millis(300),
+        ..limits()
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let endpoint = Endpoint::isolated(&namespace()).unwrap();
+    let specification = spec(true);
+    let cancellation = CancellationToken::new();
+    let driver = Arc::new(Fake {
+        open_initially: true,
+        startup_delay: Duration::from_millis(1200),
+        ..Default::default()
+    });
+    let mut owner = None;
+    let up = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let click = scope.spawn(|| {
+            up.wait();
+            let own = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            match host::claim_desktop(&own, endpoint.clone(), &specification, budgets).unwrap() {
+                DesktopClaim::Reused(response) => response,
+                DesktopClaim::Owned(_) => panic!("a second host was claimed"),
+            }
+        });
+        let first = host::start_with(endpoint.clone(), &specification, budgets, || {
+            let control = {
+                let _entered = runtime.enter();
+                OwnedControl::bind(endpoint.clone())?
+            };
+            owner = Some(runtime.spawn(host::run_headless(
+                control,
+                specification.clone(),
+                driver.clone(),
+                cancellation.clone(),
+                budgets,
+            )));
+            up.wait();
+            Ok(None)
+        })
+        .unwrap();
+        for response in [first, click.join().unwrap()] {
+            assert_eq!(response.snapshot.state, State::Ready);
+            assert_eq!(host::response_exit_code(&response), 0);
+        }
+    });
+    cancellation.cancel();
+    runtime.block_on(owner.unwrap()).unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn configuration_account_and_credential_changes_reject_reuse() {
     let fixture = Fixture::new(Fake::default(), limits());

@@ -397,6 +397,13 @@ pub struct Limits {
     pub drain: Duration,
 }
 
+impl Limits {
+    /// The longest a start may take, and so how long a second one waits for its outcome.
+    fn outcome(&self) -> Duration {
+        self.startup + self.activation
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {

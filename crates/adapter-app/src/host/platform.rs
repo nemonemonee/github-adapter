@@ -475,7 +475,6 @@ pub fn claim_desktop(
     specification: &StartupSpec,
     limits: Limits,
 ) -> Result<DesktopClaim> {
-    let deadline = Instant::now() + limits.attach;
     let client = Client::new(endpoint.clone(), limits);
     match gate_start(
         runtime,
@@ -484,9 +483,9 @@ pub fn claim_desktop(
         &specification.request(),
         limits,
     )? {
-        StartGate::Existing(response) => Ok(DesktopClaim::Reused(runtime.block_on(
-            client.wait_result(response, deadline.saturating_duration_since(Instant::now())),
-        )?)),
+        StartGate::Existing(response) => Ok(DesktopClaim::Reused(
+            runtime.block_on(client.wait_result(response, limits.outcome()))?,
+        )),
         StartGate::Held(guard) => {
             let control = {
                 let _entered = runtime.enter();
@@ -559,8 +558,7 @@ pub fn start_with(
             response
         }
     };
-    runtime
-        .block_on(client.wait_result(response, deadline.saturating_duration_since(Instant::now())))
+    runtime.block_on(client.wait_result(response, limits.outcome()))
 }
 
 fn bootstrap_failure(status: Option<i32>) -> AdapterError {
@@ -1495,7 +1493,7 @@ pub(super) fn run_desktop(options: crate::cli::Options) -> Result<i32> {
     let runtime = super::runtime()?;
     let result = (|| {
         let coordination =
-            ProcessWatch::new(limits.attach + limits.request + Duration::from_secs(5))?;
+            ProcessWatch::new(limits.outcome() + limits.request + Duration::from_secs(5))?;
         let startup = NativeStartup::capture(&runtime, options)?;
         let claim = claim_desktop(
             &runtime,
