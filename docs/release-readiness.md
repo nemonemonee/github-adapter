@@ -40,10 +40,10 @@ provide preview packages after successful runs.
   crash recovery, interrupted login recovery, sleep/resume and updates.
 - Personal login/logout, model discovery, a real Codex tool round trip/compaction,
   and supported Claude Code requests on the intended client versions.
-- Before making Freehand the default, check a cold start and a relaunch on the
-  receiving machine. Verify the expected personal login, model and effort, one
-  streamed tool call and follow-up, a model switch and return, and clean shutdown
-  without manual repair. Check Codex continuation separately in standard mode.
+- For Freehand, a cold start and a relaunch on the receiving machine. Verify the
+  expected personal login, model and effort, one streamed tool call and follow-up,
+  a model switch and return, and clean shutdown without manual repair. Check Codex
+  continuation separately in standard mode.
 - Review of the license, artwork, dependency notices, docs and clean source snapshot.
 - A decision on signed distribution versus explicitly labelled unsigned preview packages.
 - Review of personal testing results before the final release.

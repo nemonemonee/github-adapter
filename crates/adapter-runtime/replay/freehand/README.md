@@ -62,7 +62,7 @@ for an unproved build. Only the shared [replay policy](../src/lib.rt) has
 [contracts](../../../../docs/development.md#replay-policy-rust-and-rattle).
 
 What supports it is testing: [checks.py](checks.py), and a comparison with the
-adapter's Rust on 2026-12-25. Both gave the same result on 231 fixed cases and on
+adapter's Rust on 2026-12-25. Both gave the same result on 229 fixed cases and on
 1,455 of 1,464 randomly damaged replies. The worker accepted nothing that Rust
 refuses. The other nine are all malformed: it refused three that Rust accepts, and
 passed on six envelopes with a damaged `type` without setting `store` to `false`.

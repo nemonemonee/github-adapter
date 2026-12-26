@@ -172,8 +172,9 @@ bash tools/check-replay.sh "$RATTLE" proof
   on ARM. This is an execution check, **not** a proof of the implementation.
 - `proof` requests a full Bazel verdict for the Rattle library against its
   contracts. [Bootstrapping](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source)
-  requires x86-64 Linux with AVX2 and 32 GiB. Neither this verdict nor the
-  model proves the Rust compiler, HTTP parsing, event classification or the
+  requires x86-64 Linux with AVX2 and 32 GiB. **It has not been run yet**: that the
+  shared code meets its contracts rests on the Rust tests. Neither this verdict nor
+  the model proves the Rust compiler, HTTP parsing, event classification or the
   rest of the adapter. Keep testing those through the native client fixtures.
 
 ## Before a stable release

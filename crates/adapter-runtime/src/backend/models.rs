@@ -300,8 +300,8 @@ fn codex(model: &Model, priority: usize, fast: bool) -> Value {
     })
 }
 
-// Match the personal-only Freehand bridge on both catalog shapes and on
-// dispatch. An alias hidden in the picker must not be routable by ID.
+// One filter for both catalog shapes and for dispatch: an alias hidden in the
+// picker must not be routable by ID.
 fn freehand(model: &mut Model) -> Option<Value> {
     if !model.native() || !model.supports_tools() {
         return None;

@@ -48,14 +48,12 @@ github-adapter freehand --github-account LOGIN --preferred-model MODEL
 Repeat `--preferred-model` to allow alternatives in order. If none are available,
 startup stops before printing settings. This command never selects MAI, changes
 client files, starts a desktop app or reuses a listener. Use `github` instead for
-clients that rely on server-side history. See [Freehand compatibility](compatibility.md#freehand).
+clients that rely on server-side history, or for a model without native Responses.
+See [Freehand compatibility](compatibility.md#freehand).
 
-**Launcher or WSL bridge:** launch `freehand` instead of `github` as the adapter
-subcommand. If the bridge requires a fixed upstream port, pass it with `--port`.
-Keep `/v1/models` and `/v1/responses` unchanged. When the client and adapter are
-on different loopbacks, replace only `api_base` with the bridge's client-facing
-loopback URL ending in `/v1`. Stop the child when the last client closes. Do not
-start a second process on a port already managed by your launcher.
+**From a script of your own**, for example with Freehand in WSL: `--port` fixes the
+port. Relay `/v1/models` and `/v1/responses` unchanged, and replace only `api_base`
+with the address that Freehand can reach. Stop the adapter with the last client.
 
 ## Connect Codex
 
@@ -96,6 +94,12 @@ when you want explicit client configuration. Manual setup persists after exit:
 ```sh
 github-adapter restore --client both
 ```
+
+If it says that settings changed, restore one client at a time. For the one that is
+still refused, remove `ANTHROPIC_BASE_URL` from `env` in Claude's `settings.json`, or
+`openai_base_url` from Codex's `config.toml`, by hand. Then delete `manifest.json` and
+its `.original` file from the [recovery folder](configuration.md#files-and-credentials);
+otherwise the next `--setup` is refused too.
 
 ## Claude Code
 

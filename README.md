@@ -32,8 +32,8 @@ An existing MAI proxy can also be used. Personal Copilot works independently of 
 ## Get started
 
 Install your coding client separately. You need a GitHub account with access
-to the desired Copilot models. For Freehand, use a [source build](docs/development.md)
-that lists `freehand` in `github-adapter --help`.
+to the desired Copilot models. For [Freehand](https://github.com/microsoft/FreeHand),
+use a build that lists `freehand` in `github-adapter --help`.
 
 1. [Install the adapter](docs/install.md).
 2. Run `github-adapter login` and complete GitHub's device sign-in.

@@ -150,7 +150,7 @@ function Assert-Stopped {
     $running = @(Get-CimInstance Win32_Process -Filter "Name='github-adapter.exe' OR Name='github-adapter-host.exe'" |
         Where-Object { $_.ExecutablePath -and $_.ExecutablePath -in @($executable, $hostExecutable) })
     if ($running.Count) {
-        throw 'The installed native CLI or desktop host is running. Use its stop command before updating; no process was stopped.'
+        throw 'The installed native CLI or desktop host is running. Quit the app, and close Freehand and any terminal that runs it, before updating; no process was stopped.'
     }
 }
 
