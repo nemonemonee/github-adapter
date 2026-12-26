@@ -3,7 +3,7 @@ use adapter_protocol::{AdapterError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-pub const DEFAULT_MODEL_PRIORITY: &[&str] = &["gpt-6-astra", "gpt-5.6-sol"];
+pub const DEFAULT_MODEL_PRIORITY: &[&str] = &["gpt-6.3-astra", "gpt-6-astra", "gpt-5.6-sol"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

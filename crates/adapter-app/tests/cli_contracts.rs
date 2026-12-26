@@ -590,7 +590,9 @@ fn no_arguments_choose_auto_but_explicit_selectors_remain_manual() {
     assert_eq!(options.launch, Some(Launch::Codex));
     assert_eq!(options.clients, Clients::Codex);
     assert_eq!(options.probe_timeout, DEFAULT_PROBE_TIMEOUT);
-    assert_eq!(options.preferred_models, ["gpt-6-astra", "gpt-5.6-sol"]);
+    let newest_first = ["gpt-6.3-astra", "gpt-6-astra", "gpt-5.6-sol"];
+    assert_eq!(options.preferred_models, newest_first);
+    assert_eq!(parsed(&["freehand"]).preferred_models, newest_first);
     for (args, provider) in [
         (vec!["serve"], ProviderMode::Mai),
         (vec!["mai"], ProviderMode::Mai),
@@ -1690,7 +1692,6 @@ async fn freehand_verifies_personal_listener_before_printing_a_reusable_connecti
     assert_eq!(parsed(&["freehand", "--port", "5009"]).address.port(), 5009);
     assert_eq!(options.provider, ProviderMode::Github);
     assert!(!options.setup && options.launch.is_none());
-    assert_eq!(options.preferred_models, ["gpt-6.3-astra"]);
     for args in [
         &["freehand", "--provider", "mai"][..],
         &["freehand", "--choose-provider"],
@@ -1773,9 +1774,11 @@ async fn freehand_never_prints_an_unverified_or_substituted_model() {
         let fixture = Fixture::new();
         {
             let mut state = fixture.services.state.lock().unwrap();
-            if failure != "missing" {
-                state.github_models = vec!["gpt-6.3-astra".into()];
-            }
+            state.github_models = vec![if failure == "missing" {
+                "unranked".into()
+            } else {
+                "gpt-6.3-astra".into()
+            }];
             state.bad_health = failure == "wrong-health";
             state.missing_local_model = failure == "changed";
         }

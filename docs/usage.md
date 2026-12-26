@@ -37,9 +37,10 @@ github-adapter freehand
    Return to your usual Freehand home. No adapter `restore` command is needed.
    On restart, read the new settings: the port and account catalog can change.
 
-The default model is `gpt-6.3-astra`. The adapter picks the highest shared
-reasoning effort per model (`max` if offered). To pin the account and choose
-another model, substitute your login and an exact advertised ID:
+The default model is the first of `gpt-6.3-astra`, `gpt-6-astra` and `gpt-5.6-sol`
+that your account offers. The adapter picks the highest shared reasoning effort per
+model (`max` if offered). To pin the account and choose another model, substitute
+your login and an exact advertised ID:
 
 ```sh
 github-adapter freehand --github-account LOGIN --preferred-model MODEL

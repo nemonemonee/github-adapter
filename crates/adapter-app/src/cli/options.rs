@@ -366,8 +366,6 @@ where
     }
     let preferred_models = if !raw.preferred_models.is_empty() {
         raw.preferred_models
-    } else if command == Command::Freehand {
-        vec!["gpt-6.3-astra".into()]
     } else {
         DEFAULT_MODEL_PRIORITY
             .iter()
