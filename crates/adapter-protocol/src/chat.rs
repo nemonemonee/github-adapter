@@ -1056,12 +1056,15 @@ pub fn chat_to_response(completion: &Value, request: &Value) -> Result<Value> {
     let options = request_options(request)?;
     (|| {
         finite_json(completion, "completion")?;
-        let data = object(completion, "completion")?;
-        if !field(data, "error").is_null() {
-            return Err(AdapterError::invalid(
-                "completion contains an upstream error",
-            ));
+        if completion
+            .get("error")
+            .is_some_and(|error| !error.is_null())
+        {
+            return Err(
+                AdapterError::upstream("The Chat completion failed.").described_by(completion)
+            );
         }
+        let data = object(completion, "completion")?;
         if data
             .get("object")
             .is_some_and(|value| value != "chat.completion")

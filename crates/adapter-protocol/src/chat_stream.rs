@@ -325,12 +325,10 @@ impl ChatResponseStream {
 
     fn feed_inner(&mut self, chunk: &Value) -> Result<Vec<SseEvent>> {
         finite_json(chunk, "stream.chunk")?;
-        let chunk = object(chunk, "stream.chunk")?;
-        if !field(chunk, "error").is_null() {
-            return Err(AdapterError::invalid(
-                "The Chat stream contains an upstream error",
-            ));
+        if chunk.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(AdapterError::upstream("The Chat stream failed.").described_by(chunk));
         }
+        let chunk = object(chunk, "stream.chunk")?;
         if chunk
             .get("object")
             .is_some_and(|value| value != "chat.completion.chunk")

@@ -1224,6 +1224,32 @@ async fn malformed_rate_limit_bodies_keep_hints_and_valid_details_are_redacted()
 }
 
 #[tokio::test]
+async fn a_translated_chat_failure_keeps_the_upstream_code_and_message() {
+    for streaming in [false, true] {
+        let (_fixture, backend) = github(vec![model("m", false)], move |_, _| {
+            let failure = json!({"error":{"code":"quota_exceeded","message":"No quota left."}});
+            if streaming {
+                Reply::sse(&[failure])
+            } else {
+                Reply::json(failure)
+            }
+        })
+        .await;
+        let request = json!({"model":"m","input":"x"});
+        let error = if streaming {
+            let stream = backend.clone().stream_responses(request, context());
+            let events = stream.await.unwrap().try_collect::<Vec<_>>();
+            events.await.unwrap_err()
+        } else {
+            let answer = backend.complete_responses(request, context());
+            answer.await.unwrap_err()
+        };
+        assert_eq!((error.status, error.code.as_str()), (502, "quota_exceeded"));
+        assert_eq!(error.message, "No quota left.");
+    }
+}
+
+#[tokio::test]
 async fn an_http_failure_without_json_still_reports_its_status() {
     let (_fixture, backend) = github(vec![model("m", true)], |_, _| {
         Reply::raw(503, "text/html", b"<p>Service unavailable</p>".to_vec())
