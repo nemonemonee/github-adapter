@@ -510,10 +510,10 @@ impl Fixture {
                     .ok_or("The malformed SSE fixture was unexpectedly accepted")?;
                 require(
                     events.len() == 1
-                        && events[0].kind == "error"
-                        && events[0].data.as_ref().unwrap()["code"] == expected.code
-                        && events[0].data.as_ref().unwrap()["message"] == expected.message,
-                    "Malformed upstream SSE did not produce exactly one error without a completion",
+                        && events[0].kind == "response.failed"
+                        && events[0].data.as_ref().unwrap()["response"]["error"]
+                            == json!({"code": expected.code, "message": expected.message}),
+                    "Malformed upstream SSE did not produce exactly one failure without a completion",
                 )?;
                 evidence.rejections = 1;
                 evidence.cancellations = 1;
@@ -559,8 +559,8 @@ impl Fixture {
             let events = read_events(response, false).await?;
             require(
                 events.len() == 1
-                    && events[0].kind == "error"
-                    && events[0].data.as_ref().unwrap()["code"] == "cancelled",
+                    && events[0].kind == "response.failed"
+                    && events[0].data.as_ref().unwrap()["response"]["error"]["code"] == "cancelled",
                 "Graceful shutdown did not cancel the active HTTP stream explicitly",
             )?;
             registration.verify(1, false).await?;
