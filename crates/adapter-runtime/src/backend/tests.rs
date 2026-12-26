@@ -2309,10 +2309,9 @@ async fn mai_errors_regain_the_status_that_the_proxy_left_in_the_text() {
         let result = backend
             .stream_responses(json!({"model":"m","input":"x"}), context())
             .await;
-        assert_eq!(
-            result.err().unwrap(),
-            AdapterError::new(status, code, message)
-        );
+        let mut expected = AdapterError::new(status, code, message);
+        expected.retry_after = (status == 429).then_some(5);
+        assert_eq!(result.err().unwrap(), expected);
     }
 }
 

@@ -228,5 +228,8 @@ fn behind_mai(error: AdapterError) -> AdapterError {
         400 if reason.starts_with("prompt token count of ") => "context_length_exceeded",
         _ => "upstream_error",
     };
-    AdapterError::new(status, code, reason)
+    let mut error = AdapterError::new(status, code, reason);
+    // Supply a brief retry hint when an unwrapped 429 carries no Retry-After.
+    error.retry_after = (status == 429).then_some(5);
+    error
 }
