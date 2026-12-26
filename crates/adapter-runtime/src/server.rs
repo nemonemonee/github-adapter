@@ -497,7 +497,7 @@ async fn dispatch(State(state): State<ServerState>, request: Request<Body>) -> R
     let guard = context.cancel_on_drop();
     let result = inference(&state.backend, endpoint, payload, context.child())
         .await
-        .map_err(|error| state.backend.end_long_wait(error));
+        .map_err(|error| state.backend.end_long_wait(error, anthropic));
     match result {
         Ok(Inference::Json(value)) => Json(value).into_response(),
         Ok(Inference::Stream(mut stream)) => {

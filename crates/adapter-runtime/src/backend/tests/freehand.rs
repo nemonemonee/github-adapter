@@ -356,35 +356,55 @@ async fn a_hidden_tool_snapshot_still_blocks_encrypted_state_retry() {
 }
 
 #[tokio::test]
-async fn only_freehand_is_left_to_sit_out_a_long_wait() {
-    for (profile, wait, reason) in [
+async fn each_client_gets_a_long_wait_in_a_form_that_cannot_look_like_a_hang() {
+    use Profile::{Freehand, Standard};
+    let claude = json!({"model":ASTRA,"max_tokens":32,"messages":[{"role":"user","content":"a"}]});
+    for (profile, path, wait, kept, reason) in [
+        (Standard, "responses", "60", true, "Slow down"),
         (
-            Profile::Standard,
-            None,
-            "Slow down. The advised wait is 30 minutes.",
+            Standard,
+            "responses",
+            "61",
+            false,
+            "Slow down. The advised wait is 2 minutes.",
         ),
-        (Profile::Freehand, Some("1800"), "Slow down."),
+        (
+            Standard,
+            "messages",
+            "604800",
+            true,
+            "Slow down. The advised wait is 168 hours.",
+        ),
+        (Freehand, "responses", "1800", true, "Slow down"),
     ] {
-        let (_fixture, backend) = github_for(profile, vec![astra()], |_, _| {
-            Reply::json(json!({"error":{"code":"user_model_rate_limited","message":"Slow down."}}))
+        let request = if path == "messages" {
+            claude.clone()
+        } else {
+            prompt("a")
+        };
+        let (_fixture, backend) = github_for(profile, vec![astra()], move |_, _| {
+            Reply::json(json!({"error":{"code":"user_model_rate_limited","message":"Slow down"}}))
                 .status(429)
-                .header("Retry-After", "1800")
+                .header("Retry-After", wait)
         })
         .await;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
-        let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let endpoint = format!("http://{}/v1/{path}", listener.local_addr().unwrap());
         let shutdown = tokio_util::sync::CancellationToken::new();
         let options = crate::server::ServerOptions::default();
         let server = crate::server::serve(listener, backend, options, shutdown.clone());
         let server = tokio::spawn(server);
         let client = transport::client(true).unwrap();
-        let reply = client.post(endpoint).json(&prompt("a")).send().await;
+        let reply = client.post(endpoint).json(&request).send().await;
         let reply = reply.unwrap();
         assert_eq!(reply.status(), 429);
         let header = reply.headers().get("Retry-After");
-        assert_eq!(header.map(|value| value.to_str().unwrap()), wait);
+        assert_eq!(
+            header.map(|value| value.to_str().unwrap()),
+            kept.then_some(wait)
+        );
         let error = reply.json::<Value>().await.unwrap();
         assert_eq!(error["error"]["message"], reason);
         shutdown.cancel();

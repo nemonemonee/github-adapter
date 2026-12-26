@@ -276,13 +276,19 @@ impl Backend {
     /// Codex sits out any Retry-After without saying why, so a long one looks
     /// like a hang. Put it in the message instead: the turn ends, and the person
     /// can pick another model. OpenAI's own library obeys a minute at most, too.
-    /// Freehand shows the wait and can stop it.
-    pub(crate) fn end_long_wait(&self, mut error: AdapterError) -> AdapterError {
+    /// Claude Code ends the turn at a longer hint by itself, and without one it
+    /// tries ten more times. Freehand shows the wait and can stop it.
+    pub(crate) fn end_long_wait(&self, mut error: AdapterError, anthropic: bool) -> AdapterError {
         if self.profile == Profile::Standard
-            && let Some(delay) = error.retry_after.take_if(|delay| *delay > 60)
+            && let Some(delay) = error.retry_after.filter(|delay| *delay > 60)
         {
-            let minutes = delay.div_ceil(60);
-            error.message = format!("{} The advised wait is {minutes} minutes.", error.message);
+            let wait = match delay.div_ceil(60) {
+                minutes if minutes <= 120 => format!("{minutes} minutes"),
+                minutes => format!("{} hours", minutes.div_ceil(60)),
+            };
+            let reason = error.message.trim_end_matches('.');
+            error.message = format!("{reason}. The advised wait is {wait}.");
+            error.retry_after = anthropic.then_some(delay);
         }
         error
     }

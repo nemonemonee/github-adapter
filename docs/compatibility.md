@@ -89,10 +89,12 @@ the sign-in refresh wait only for their own limits. The adapter suppresses calls
 for up to an hour, or one second without a usable hint. It does not replay the
 request or change model, account or provider. MAI does not share this cooldown.
 
-A valid `Retry-After` delay or HTTP date of up to a minute is returned as seconds.
-Codex waits out any such delay without saying why, so a longer one is stated in
-the error message instead, and the turn ends. The Freehand profile returns the
-full delay: Freehand shows the wait and can stop it.
+A valid `Retry-After` delay or HTTP date is returned as seconds. Codex waits out
+any delay without saying why, so on the OpenAI routes a wait of over a minute is
+stated in the error message instead, and the turn ends. Codex then shows its own
+text for HTTP 429, not that message. Claude Code and Freehand get every delay:
+Claude Code ends the turn itself if it is over a minute, but tries ten more times
+without one, and Freehand shows the wait and can stop it.
 
 ## Boundaries
 
