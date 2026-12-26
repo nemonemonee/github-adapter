@@ -157,6 +157,7 @@ impl Recovery {
                         | "server_error"
                         | "rate_limit_error"
                         | "context_length_exceeded"
+                        | "model_max_prompt_tokens_exceeded"
                 )
             })
             .unwrap_or("upstream_error");

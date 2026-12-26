@@ -184,7 +184,7 @@ pub(super) async fn client_command<S: Services>(
                     Ok(if configured { 0 } else { 1 })
                 }
                 Err(error) => {
-                    services.output(Output::Standard, &format!("Local health unavailable: {}. This does not establish that the port is free.", safe_text(&error.message)))?;
+                    services.output(Output::Standard, &format!("Local health unavailable: {}. This does not establish that the port is free.", safe_text(error.message.trim_end_matches('.'))))?;
                     Ok(1)
                 }
             }
