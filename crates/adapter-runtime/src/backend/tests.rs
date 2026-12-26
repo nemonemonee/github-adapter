@@ -2259,6 +2259,64 @@ async fn mai_long_opaque_response_ids_complete_and_remain_pollable() {
 }
 
 #[tokio::test]
+async fn mai_errors_regain_the_status_that_the_proxy_left_in_the_text() {
+    for (sent, status, code, message) in [
+        (
+            "Copilot API error (400): prompt token count of 300000 exceeds the limit of 272000",
+            400,
+            "context_length_exceeded",
+            "prompt token count of 300000 exceeds the limit of 272000",
+        ),
+        (
+            "Copilot API error (400): The model is not supported.",
+            400,
+            "upstream_error",
+            "The model is not supported.",
+        ),
+        (
+            "Copilot API error (429): Slow down.",
+            429,
+            "rate_limit_exceeded",
+            "Slow down.",
+        ),
+        (
+            "upstream request timed out",
+            500,
+            "internal_error",
+            "upstream request timed out",
+        ),
+    ] {
+        let fixture = Fixture::start(move |request, _| match request.path.as_str() {
+            "/" => Reply::json(json!({"message":"MAI LLM Proxy server is running"})),
+            "/v1/models" => Reply::json(json!({"data":[{"id":"m"}]})),
+            "/v1/responses" => Reply::json(json!({
+                "error": {"message": sent, "type": "server_error", "code": "internal_error"}
+            }))
+            .status(500),
+            _ => panic!("Unexpected request"),
+        })
+        .await;
+        let cache = CacheFile::new(&json!({"models":[{"slug":"m"}]}));
+        let backend = Backend::connect(
+            BackendConfig::Mai {
+                upstream: fixture.origin.to_string(),
+                models_cache: cache.path.clone(),
+            },
+            context(),
+        )
+        .await
+        .unwrap();
+        let result = backend
+            .stream_responses(json!({"model":"m","input":"x"}), context())
+            .await;
+        assert_eq!(
+            result.err().unwrap(),
+            AdapterError::new(status, code, message)
+        );
+    }
+}
+
+#[tokio::test]
 async fn mai_rejects_idless_pending_and_malformed_retrieved_resources() {
     for (retrieved, resource) in [
         (false, json!({"status":"queued","output":[]})),

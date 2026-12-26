@@ -125,11 +125,8 @@ impl Backend {
         let redaction = operation.binding().redaction();
         let result = async {
             let request = operation.request(context)?;
-            let provider = if operation.binding().github() {
-                "Personal Copilot"
-            } else {
-                "MAI"
-            };
+            let github = operation.binding().github();
+            let provider = if github { "Personal Copilot" } else { "MAI" };
             let response = transport::send(request, context, provider).await?;
             if let Operation::Inference(prepared) = &mut operation {
                 prepared
@@ -202,7 +199,8 @@ impl Backend {
                     &redaction,
                 );
             }
-            Err(error.described_by(&payload))
+            let error = error.described_by(&payload);
+            Err(if github { error } else { behind_mai(error) })
         }
         .await;
         result.map_err(|error| redaction.error(error))
@@ -215,4 +213,20 @@ fn upstream_error(status: u16) -> AdapterError {
         "upstream_error",
         format!("The selected upstream returned HTTP {status}."),
     )
+}
+
+/// Unwrap an HTTP status embedded in an HTTP 500 upstream error message.
+fn behind_mai(error: AdapterError) -> AdapterError {
+    let text = error.message.strip_prefix("Copilot API error (");
+    let Some((status, reason)) = text.and_then(|text| text.split_once("): ")) else {
+        return error;
+    };
+    let status = status.parse().map_or(error.status, transport::error_status);
+    let code = match status {
+        429 => "rate_limit_exceeded",
+        // Map prompt-limit refusals so clients can compact instead of retrying.
+        400 if reason.starts_with("prompt token count of ") => "context_length_exceeded",
+        _ => "upstream_error",
+    };
+    AdapterError::new(status, code, reason)
 }
