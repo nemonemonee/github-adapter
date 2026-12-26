@@ -74,7 +74,8 @@ Each failure carries the upstream's own code and message where it sent them.
 Codex and Freehand use the code to tell what another try cannot fix, such as a
 full context, from a dropped connection. They know a full context only as
 `context_length_exceeded`, so Copilot's `model_max_prompt_tokens_exceeded`
-becomes that.
+becomes that. Codex also sits out any wait that the text of a
+`rate_limit_exceeded` names, so one of over a minute becomes `rate_limited`.
 
 Claude Code goes by the status and repeats a 502 ten times. A full context, a
 spent quota or a refused prompt is therefore an HTTP 400, even if the upstream

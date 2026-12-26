@@ -931,6 +931,23 @@ fn native_failures_take_precedence_over_invalid_response_identifiers() {
 }
 
 #[test]
+fn codex_is_not_left_to_sit_out_a_long_wait_named_in_the_text() {
+    for (message, code) in [
+        ("Rate limit reached.", "rate_limit_exceeded"),
+        ("Please try again in 1.5s.", "rate_limit_exceeded"),
+        ("Try again in 60 seconds.", "rate_limit_exceeded"),
+        ("Try again in 1800 seconds.", "rate_limited"),
+    ] {
+        let failure = json!({"type": "error", "code": "rate_limit_exceeded", "message": message});
+        let error = assert_status(NativeStream::new().push(event(failure)), 502);
+        assert_eq!(
+            (error.code.as_str(), error.message.as_str()),
+            (code, message)
+        );
+    }
+}
+
+#[test]
 fn an_upstream_failure_keeps_its_code_if_that_is_a_plain_name() {
     let failed = |error: Value| json!({"type": "response.failed", "response": {"error": error}});
     for (failure, code) in [

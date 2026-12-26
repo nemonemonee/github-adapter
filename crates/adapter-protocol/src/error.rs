@@ -54,15 +54,30 @@ impl AdapterError {
         if self.status != 429
             && let Some(code) = text("code").filter(plain)
         {
-            // Codex and Freehand know a full context only by OpenAI's name for it.
             self.code = match code {
+                // Codex and Freehand know a full context only by OpenAI's name for it.
                 "model_max_prompt_tokens_exceeded" => "context_length_exceeded",
+                // Codex sits out, in silence, any wait that the text of this one names.
+                // Under another name it tries five times and then shows the text.
+                "rate_limit_exceeded" if names_long_wait(&self.message) => "rate_limited",
                 code => code,
             }
             .to_owned();
         }
         self
     }
+}
+
+/// Whether a text like "Try again in 1800 seconds." asks for over a minute. The
+/// unit doesn't matter: a wait given in milliseconds needs no exact timing.
+fn names_long_wait(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let Some((_, wait)) = text.split_once("try again in") else {
+        return false;
+    };
+    let digits = wait.trim_start().chars().take_while(char::is_ascii_digit);
+    let number = digits.collect::<String>().parse::<u64>();
+    number.is_ok_and(|number| number > 60)
 }
 
 impl fmt::Display for AdapterError {
