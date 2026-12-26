@@ -261,8 +261,16 @@ pub fn encode_message(value: &impl Serialize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Windows' ERROR_PIPE_LISTENING.
+const NO_CLIENT_YET: i32 = 536;
+
 pub async fn read_message(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
-    let length = stream.read_u32_le().await.map_err(|_| io_failure())? as usize;
+    let mut length = stream.read_u32_le().await;
+    // Some Windows builds say this only after the client came, about a read from before. No byte is lost.
+    if matches!(&length, Err(error) if error.raw_os_error() == Some(NO_CLIENT_YET)) {
+        length = stream.read_u32_le().await;
+    }
+    let length = length.map_err(|_| io_failure())? as usize;
     if length == 0 || length > MAX_MESSAGE_BYTES {
         return Err(invalid_schema());
     }

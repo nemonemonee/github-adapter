@@ -5,10 +5,12 @@ use std::net::SocketAddr;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use adapter_app::cli::{self, Options, Parsed};
@@ -21,7 +23,7 @@ use adapter_app::listener;
 use adapter_protocol::{AdapterError, Result};
 use futures_util::future::BoxFuture;
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -553,6 +555,33 @@ fn protocol_rejects_unknown_versions_fields_actions_and_sizes() {
     assert!(host::decode_request(&vec![b' '; MAX_MESSAGE_BYTES + 1]).is_err());
     assert!(host::encode_message(&"x".repeat(MAX_MESSAGE_BYTES)).is_err());
     assert!(host::decode_request(b"").is_err());
+}
+
+struct LateReport<'a> {
+    told: bool,
+    message: &'a [u8],
+}
+
+impl AsyncRead for LateReport<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if !std::mem::replace(&mut self.told, true) {
+            return Poll::Ready(Err(std::io::Error::from_raw_os_error(536)));
+        }
+        Pin::new(&mut self.message).poll_read(context, buffer)
+    }
+}
+
+#[tokio::test]
+async fn a_late_report_of_no_client_yet_does_not_lose_the_request() {
+    let mut stream = LateReport {
+        told: false,
+        message: b"\x05\0\0\0hello",
+    };
+    assert_eq!(host::read_message(&mut stream).await.unwrap(), b"hello");
 }
 
 #[tokio::test]
