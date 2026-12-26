@@ -398,7 +398,7 @@ impl Backend {
             {
                 return Ok((cached.catalog.clone(), binding.clone()));
             }
-            *cached = None;
+            let previous = cached.take().filter(|known| known.endpoint == endpoint);
             let catalog = async {
                 let cache = if binding.github() {
                     None
@@ -437,7 +437,12 @@ impl Backend {
                 {
                     *display = None;
                 }
-            })?;
+            });
+            let catalog = match (catalog, previous) {
+                // A limit on the list does not limit the models it names.
+                (Err(error), Some(known)) if error.status == 429 => known.catalog,
+                (catalog, _) => catalog?,
+            };
             let fresh = CachedCatalog {
                 endpoint,
                 expires_at: Instant::now() + Duration::from_secs(300),

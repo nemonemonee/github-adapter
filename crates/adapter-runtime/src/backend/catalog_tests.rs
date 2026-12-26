@@ -270,9 +270,39 @@ async fn received_auth_errors_retire_display_cache_and_never_become_cached_succe
 }
 
 #[tokio::test]
+async fn a_limited_model_list_leaves_the_known_models_in_use() {
+    let lists = Arc::new(AtomicUsize::new(0));
+    let calls = lists.clone();
+    let fixture = Fixture::start(move |request, origin| match request.path.as_str() {
+        "/user" => Reply::json(json!({"login": "user"})),
+        "/copilot_internal/v2/token" => Reply::json(authorization(origin, "fixture-service")),
+        "/models" if calls.fetch_add(1, Ordering::SeqCst) == 0 => {
+            Reply::json(json!({"data": [model("m", true)]}))
+        }
+        "/models" => Reply::json(json!({"error": {"message": "Too many requests."}}))
+            .status(429)
+            .header("Retry-After", "1800"),
+        _ => Reply::json(response("answered", "ok")),
+    })
+    .await;
+    let backend = connect(&fixture).await;
+    let known = backend.model_catalog(&context()).await.unwrap();
+    for _ in 0..2 {
+        backend.catalog.lock().await.as_mut().unwrap().expires_at = Instant::now();
+        assert_eq!(backend.model_catalog(&context()).await.unwrap(), known);
+        let ask = json!({"model": "m", "input": "hello"});
+        backend.complete_responses(ask, context()).await.unwrap();
+    }
+    assert_eq!(lists.load(Ordering::SeqCst), 2, "one refresh was refused");
+}
+
+#[tokio::test]
 async fn rejected_metadata_headers_never_turn_into_stale_successes_or_inference() {
     for status in [401, 403, 429] {
         for reject_token in [false, true] {
+            if status == 429 && !reject_token {
+                continue; // A limited list is not a rejected one: see the test above.
+            }
             let exchanges = Arc::new(AtomicUsize::new(0));
             let token_calls = exchanges.clone();
             let metadata = Arc::new(AtomicUsize::new(0));

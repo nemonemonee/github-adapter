@@ -84,10 +84,11 @@ the queue.
 An upstream HTTP 429 returns `error.code: rate_limit_exceeded` even if its error
 body is missing or unreadable. Later requests for that model see the remaining
 wait without another upstream call, whichever client sends them. Other models
-keep working unless GitHub names a limit on the whole account. The model list and
-the sign-in refresh wait only for their own limits. The adapter suppresses calls
-for up to an hour, or one second without a usable hint. It does not replay the
-request or change model, account or provider. MAI does not share this cooldown.
+keep working unless GitHub names a limit on the whole account or limits the
+sign-in refresh. A limited model list leaves the known models in use. The adapter
+suppresses calls for up to an hour, or one second without a usable hint. It does
+not replay the request or change model, account or provider. MAI does not share
+this cooldown.
 
 A valid `Retry-After` delay or HTTP date is returned as seconds. Codex waits out
 any delay without saying why, so on the OpenAI routes a wait of over a minute is
