@@ -26,8 +26,8 @@ particular, they do not qualify the Freehand profile or its client handoff.
 | Native macOS release bundles | Both architectures built; ad-hoc signatures and extracted packages verified |
 
 Native macOS CI compiles, links, tests and verifies packages on
-[Apple Silicon](https://github.com/nemonemonee/github-adapter/actions/runs/37508493361/job/112423172225)
-and [Intel](https://github.com/nemonemonee/github-adapter/actions/runs/37508493361/job/112423171995),
+[Apple Silicon](https://github.com/nemonemonee/github-adapter/actions/runs/37510072235/job/112428608651)
+and [Intel](https://github.com/nemonemonee/github-adapter/actions/runs/37510072235/job/112428608750),
 including the discovery signature regressions. The two ignored checks cover a
 Keychain round trip and verification of an installed Codex app on a receiving Mac.
 [Test builds](https://github.com/nemonemonee/github-adapter/actions/workflows/verify.yml)
@@ -35,7 +35,8 @@ provide preview packages after successful runs.
 
 ## Live checks
 
-On one Windows ARM64 computer, on 2026-12-26 and 27, with the current source:
+On one Windows ARM64 computer, on 2026-12-26 and 2026-12-27 (prior to the
+2026-12-28 review fixes):
 
 | Check | Result |
 |---|---|
@@ -44,8 +45,8 @@ On one Windows ARM64 computer, on 2026-12-26 and 27, with the current source:
 | The same through an MAI proxy | Passed |
 | Freehand 0.1.6, a cold start and a relaunch: its own `check`, a tool call, a model switch within a session | Passed |
 
-Still open there: sign-in and logout, and sleep and resume. No live check has run
-on Windows x64 or on a Mac.
+Still open there: a live re-check on the final pre-release tip, sign-in and
+logout, and sleep and resume. No live check has run on Windows x64 or on a Mac.
 
 ## Before a stable release
 

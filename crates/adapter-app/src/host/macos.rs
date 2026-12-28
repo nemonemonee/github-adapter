@@ -835,4 +835,178 @@ mod tests {
             .unwrap();
         assert!(!endpoint.socket.exists());
     }
+
+    struct GatedDriver {
+        ready: CancellationToken,
+    }
+
+    impl Driver for GatedDriver {
+        fn serve(
+            &self,
+            host: HostHandle,
+            cancellation: CancellationToken,
+        ) -> futures_util::future::BoxFuture<'_, Result<i32>> {
+            let ready = self.ready.clone();
+            Box::pin(async move {
+                tokio::select! {
+                    _ = cancellation.cancelled() => return Ok(0),
+                    _ = ready.cancelled() => {}
+                }
+                host.backend_ready("127.0.0.1:5001".parse().unwrap());
+                cancellation.cancelled().await;
+                Ok(0)
+            })
+        }
+
+        fn open_codex(&self) -> futures_util::future::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn start_with_releases_startup_lock_before_waiting_for_slow_host_readiness() {
+        let endpoint = Endpoint::isolated(&format!("lock-{}", std::process::id())).unwrap();
+        let held = start_guard(&endpoint, Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            start_guard(&endpoint, Duration::ZERO).unwrap_err().code,
+            "host_starting"
+        );
+        drop(held);
+
+        let limits = Limits {
+            request: Duration::from_secs(2),
+            attach: Duration::from_secs(2),
+            startup: Duration::from_secs(5),
+            activation: Duration::from_secs(1),
+            drain: Duration::from_secs(2),
+        };
+        let specification = StartupSpec {
+            specification: "a".repeat(64),
+            credentials: "b".repeat(64),
+            opens_codex: false,
+        };
+        let host_runtime = crate::host::runtime().unwrap();
+        let ready = CancellationToken::new();
+        let cancellation = CancellationToken::new();
+        let _cancel_on_drop = cancellation.clone().drop_guard();
+        let (owner_tx, owner_rx) = tokio::sync::oneshot::channel();
+        let owner = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                start_with(endpoint.clone(), &specification, limits, || {
+                    let control = {
+                        let _entered = host_runtime.enter();
+                        OwnedControl::bind(endpoint.clone())?
+                    };
+                    let task = host_runtime.spawn(run_headless(
+                        control,
+                        specification.clone(),
+                        Arc::new(GatedDriver {
+                            ready: ready.clone(),
+                        }),
+                        cancellation.clone(),
+                        limits,
+                    ));
+                    assert!(owner_tx.send(task).is_ok());
+                    Ok(None)
+                })
+            });
+            let owner = owner_rx.blocking_recv().unwrap();
+            let lock_error = start_guard(&endpoint, limits.request).err();
+            let click = scope.spawn(|| {
+                let own = crate::host::runtime()?;
+                let claim = claim_desktop(&own, endpoint.clone(), &specification, limits);
+                own.shutdown_timeout(Duration::from_secs(2));
+                claim
+            });
+            ready.cancel();
+            assert!(lock_error.is_none(), "{lock_error:?}");
+            let first_response = first.join().unwrap().unwrap();
+            assert_eq!(first_response.snapshot.state, State::Ready);
+            match click.join().unwrap().unwrap() {
+                DesktopClaim::Reused(response) => {
+                    assert_eq!(response.snapshot.state, State::Ready);
+                    assert_eq!(response.process_id, first_response.process_id);
+                }
+                DesktopClaim::Owned(_) => panic!("a second host was claimed"),
+            }
+            owner
+        });
+        cancellation.cancel();
+        host_runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), owner).await })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        host_runtime.shutdown_timeout(Duration::from_secs(2));
+        let _ = std::fs::remove_file(&endpoint.lock);
+        assert!(!endpoint.socket.exists());
+    }
+
+    #[test]
+    fn claim_desktop_releases_startup_lock_before_waiting_for_slow_host_readiness() {
+        let endpoint = Endpoint::isolated(&format!("claim-{}", std::process::id())).unwrap();
+        let limits = Limits {
+            request: Duration::from_secs(2),
+            attach: Duration::from_secs(2),
+            startup: Duration::from_secs(5),
+            activation: Duration::from_secs(1),
+            drain: Duration::from_secs(2),
+        };
+        let specification = StartupSpec {
+            specification: "a".repeat(64),
+            credentials: "b".repeat(64),
+            opens_codex: false,
+        };
+        let host_runtime = crate::host::runtime().unwrap();
+        let ready = CancellationToken::new();
+        let cancellation = CancellationToken::new();
+        let _cancel_on_drop = cancellation.clone().drop_guard();
+        let started = std::sync::Barrier::new(2);
+        let owner = std::thread::scope(|scope| {
+            let pre_guard = start_guard(&endpoint, limits.request).unwrap();
+            let claim = scope.spawn(|| {
+                let own = crate::host::runtime()?;
+                started.wait();
+                let result = claim_desktop(&own, endpoint.clone(), &specification, limits);
+                own.shutdown_timeout(Duration::from_secs(2));
+                result
+            });
+            started.wait();
+            std::thread::sleep(Duration::from_millis(80));
+            let control = {
+                let _entered = host_runtime.enter();
+                OwnedControl::bind(endpoint.clone()).unwrap()
+            };
+            let owner = host_runtime.spawn(run_headless(
+                control,
+                specification.clone(),
+                Arc::new(GatedDriver {
+                    ready: ready.clone(),
+                }),
+                cancellation.clone(),
+                limits,
+            ));
+            drop(pre_guard);
+            std::thread::sleep(Duration::from_millis(80));
+            let lock_error = start_guard(&endpoint, limits.request).err();
+            ready.cancel();
+            assert!(lock_error.is_none(), "{lock_error:?}");
+            match claim.join().unwrap().unwrap() {
+                DesktopClaim::Reused(response) => {
+                    assert_eq!(response.snapshot.state, State::Ready);
+                }
+                DesktopClaim::Owned(_) => panic!("a second host was claimed"),
+            }
+            owner
+        });
+        cancellation.cancel();
+        host_runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), owner).await })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        host_runtime.shutdown_timeout(Duration::from_secs(2));
+        let _ = std::fs::remove_file(&endpoint.lock);
+        assert!(!endpoint.socket.exists());
+    }
 }

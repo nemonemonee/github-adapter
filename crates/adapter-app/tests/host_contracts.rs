@@ -471,6 +471,11 @@ fn entry_routes_only_requested_background_commands() {
     ] {
         assert!(entry(&args).is_err(), "{args:?}");
     }
+    let default_order = "gpt-6.3-astra, gpt-6-astra, gpt-5.6-sol";
+    assert_eq!(
+        adapter_runtime::selection::DEFAULT_MODEL_PRIORITY.join(", "),
+        default_order
+    );
     for args in [
         &["adapter", "--help"][..],
         &["adapter", "start", "--help"],
@@ -482,8 +487,13 @@ fn entry_routes_only_requested_background_commands() {
         assert!(text.contains("github-adapter-host.exe"));
         assert!(text.contains("CLI start reuses a compatible host"));
         assert!(text.contains("github-adapter freehand"));
+        assert!(text.contains(default_order));
         assert!(!text.contains("not implemented"));
     }
+    let Parsed::Display(cli_help) = cli::parse_from(["adapter", "--help"]).unwrap() else {
+        panic!("expected cli help");
+    };
+    assert!(cli_help.contains(default_order));
 }
 
 #[test]

@@ -233,8 +233,10 @@ From the extracted package root, on the matching Windows architecture:
   pwsh -NoProfile -File .\tools\install-native.ps1 -Source .\bin\github-adapter.exe
 
 The installer requires both binary siblings and the bundled icon.
-Close the installed adapter before updating. If optional images are enabled,
-close Codex too so its native image MCP helper releases the executable.
+Close the installed adapter before updating, and also close Freehand and any
+terminal running a foreground adapter command (status and stop do not detect
+foreground freehand or github runs). If optional images are enabled, close
+Codex too so its native image MCP helper releases the executable.
 Installation creates the native GUI shortcut but does not start the host.
 It restores stopped legacy Codex routing when verified recovery data exists.
 Use -NoConfigurationChange to leave client settings unchanged.
