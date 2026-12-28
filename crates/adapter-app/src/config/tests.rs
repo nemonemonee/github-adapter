@@ -526,6 +526,106 @@ fn mac_unicode_normalization_aliases_share_locks_on_both_volume_types() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn mac_mutex_guard_releases_flock_immediately_during_concurrent_process_spawns() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SpawnerGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SpawnerGuard {
+        fn stop_and_join(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                handle.join().unwrap();
+            }
+        }
+    }
+
+    impl Drop for SpawnerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let key = filesystem::key(&fixture.root.path().join("concurrent-spawn-lock.toml")).unwrap();
+    let identity = format!("target:{key}");
+
+    let first = filesystem::MutexGuard::acquire(&identity).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawner_stop = Arc::clone(&stop);
+    let spawner_count = Arc::clone(&spawns);
+    let mut spawner = SpawnerGuard {
+        stop,
+        handle: Some(std::thread::spawn(move || {
+            while !spawner_stop.load(Ordering::Acquire) {
+                let status = Command::new("/usr/bin/true")
+                    .status()
+                    .expect("spawn /usr/bin/true");
+                assert!(status.success());
+                spawner_count.fetch_add(1, Ordering::Release);
+            }
+        })),
+    };
+
+    // Passing control 1: an actively held guard still blocks a second acquire
+    // with 409 configuration_conflict during concurrent spawns.
+    let mut checks = 0usize;
+    loop {
+        let conflict = filesystem::MutexGuard::acquire(&identity).err().unwrap();
+        assert_eq!(conflict.status, 409);
+        assert_eq!(conflict.code, "configuration_conflict");
+        checks += 1;
+        if checks >= 5 && spawns.load(Ordering::Acquire) >= 5 {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    drop(first);
+
+    // Repeated acquire -> drop -> acquire must succeed while another thread
+    // concurrently spawns /usr/bin/true (catching XNU's O_CLOEXEC posix_spawn
+    // open-file-description refcount window before fdt_exec()).
+    let baseline = spawns.load(Ordering::Acquire);
+    let mut iterations = 0usize;
+    let g2 = loop {
+        let g1 = filesystem::MutexGuard::acquire(&identity).unwrap();
+        drop(g1);
+        let next = filesystem::MutexGuard::acquire(&identity).unwrap();
+        iterations += 1;
+        if iterations >= 200 && spawns.load(Ordering::Acquire) >= baseline + 30 {
+            break next;
+        }
+        drop(next);
+    };
+
+    let before_join = spawns.load(Ordering::Acquire);
+    while spawns.load(Ordering::Acquire) < before_join + 5 {
+        std::thread::yield_now();
+    }
+    spawner.stop_and_join();
+
+    // Passing control 2: after g1 dropped, g2 acquired during spawns, and the
+    // spawner thread joined (completing fdt_exec on any inherited fg1), g2
+    // must still reject a contending acquire with 409 configuration_conflict.
+    let conflict = filesystem::MutexGuard::acquire(&identity).err().unwrap();
+    assert_eq!(conflict.status, 409);
+    assert_eq!(conflict.code, "configuration_conflict");
+    drop(g2);
+
+    let _final_guard = filesystem::MutexGuard::acquire(&identity).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn mac_login_registration_is_private_and_preserves_a_racing_editor() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let fixture = Fixture::new();

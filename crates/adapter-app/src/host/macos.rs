@@ -333,7 +333,24 @@ impl Client {
     }
 }
 
-fn start_guard(endpoint: &Endpoint, budget: Duration) -> Result<File> {
+#[derive(Debug)]
+struct StartGuard(File);
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        // Explicit LOCK_UN releases the flock immediately even if a concurrent
+        // posix_spawn/fork in another thread briefly holds an O_CLOEXEC ref to
+        // this open file description until fdt_exec().
+        loop {
+            let rc = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+            if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    }
+}
+
+fn start_guard(endpoint: &Endpoint, budget: Duration) -> Result<StartGuard> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -354,7 +371,7 @@ fn start_guard(endpoint: &Endpoint, budget: Duration) -> Result<File> {
     let deadline = Instant::now() + budget;
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(file);
+            return Ok(StartGuard(file));
         }
         if std::io::Error::last_os_error().raw_os_error() != Some(libc::EWOULDBLOCK)
             || Instant::now() >= deadline

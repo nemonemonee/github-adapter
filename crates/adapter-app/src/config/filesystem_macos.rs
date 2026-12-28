@@ -554,7 +554,7 @@ pub(super) fn path_key(path: &Path) -> Result<String> {
 }
 
 pub(in crate::config) struct MutexGuard {
-    _file: File,
+    file: File,
 }
 
 impl MutexGuard {
@@ -600,6 +600,20 @@ impl MutexGuard {
             }
             return Err(io_error("acquire a target-path configuration lock", &error));
         }
-        Ok(Self { _file: file })
+        Ok(Self { file })
+    }
+}
+
+impl Drop for MutexGuard {
+    fn drop(&mut self) {
+        // Explicit LOCK_UN releases the flock immediately even if a concurrent
+        // posix_spawn/fork in another thread briefly holds an O_CLOEXEC ref to
+        // this open file description until fdt_exec().
+        loop {
+            let rc = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+            if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
     }
 }
