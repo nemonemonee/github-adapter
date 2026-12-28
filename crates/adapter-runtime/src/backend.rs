@@ -41,7 +41,7 @@ use tokio::time::Instant;
 use url::Url;
 
 pub use stream::EventStream;
-pub(crate) use stream::{Frame, FrameStream};
+pub(crate) use stream::{Frame, FrameError, FrameStream};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Profile {
@@ -438,14 +438,30 @@ impl Backend {
                     *display = None;
                 }
             });
-            let catalog = match (catalog, previous) {
+            let (catalog, ttl) = match (catalog, &binding) {
+                (Ok(catalog), _) => (catalog, Duration::from_secs(300)),
                 // A limit on the list does not limit the models it names.
-                (Err(error), Some(known)) if error.status == 429 => known.catalog,
-                (catalog, _) => catalog?,
+                (Err(error), Binding::Github { auth, .. }) if error.status == 429 && !force => {
+                    let known = previous.or_else(|| {
+                        self.display_catalog
+                            .read()
+                            .ok()
+                            .and_then(|display| display.clone())
+                            .filter(|known| known.endpoint == endpoint)
+                    });
+                    let Some(known) = known else {
+                        return Err(error);
+                    };
+                    let limit = crate::rate_limit::Limit::Catalog;
+                    let wait = auth.cooldown.remaining(&limit);
+                    let ttl = wait.clamp(Duration::from_secs(1), Duration::from_secs(300));
+                    (known.catalog, ttl)
+                }
+                (Err(error), _) => return Err(error),
             };
             let fresh = CachedCatalog {
                 endpoint,
-                expires_at: Instant::now() + Duration::from_secs(300),
+                expires_at: Instant::now() + ttl,
                 catalog: catalog.clone(),
             };
             if let Ok(mut display) = self.display_catalog.write() {
@@ -561,9 +577,9 @@ impl Backend {
                     &value,
                     &prepared.binding.redaction(),
                 );
-                return Err(
-                    AdapterError::upstream("The native response failed.").described_by(&value)
-                );
+                let error = AdapterError::upstream("The native response failed.");
+                let error = error.described_by(&value);
+                return Err(stream::preserve_rate_limit(self.profile, &value, error));
             }
             prepared.trace.observe_json(&value);
             let compacting = prepared.kind == RequestKind::Compaction;
@@ -593,7 +609,7 @@ impl Backend {
         }
         let mut incoming = Incoming::new(
             response,
-            Mode::native(self.profile),
+            Mode::native(self.profile, false),
             context,
             "Native Responses",
         )?;

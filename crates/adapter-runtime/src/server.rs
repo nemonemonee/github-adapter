@@ -1,4 +1,4 @@
-use crate::backend::{Backend, Frame, FrameStream};
+use crate::backend::{Backend, Frame, FrameError, FrameStream};
 use crate::context::{CancelOnDrop, RequestContext};
 use crate::http_routes::Endpoint;
 use adapter_protocol::anthropic;
@@ -219,11 +219,14 @@ pub async fn serve(
 fn error_response(mut error: AdapterError, anthropic: bool) -> Response {
     // An accepted reply can still be refused for good. Claude Code repeats a 502
     // ten times, with the whole prompt, but not a 400.
+    let long_wait = anthropic
+        && error.code == "rate_limited"
+        && adapter_protocol::error::names_long_wait(&error.message);
     if error.status == 502
-        && matches!(
+        && (matches!(
             error.code.as_str(),
-            "context_length_exceeded" | "insufficient_quota" | "invalid_prompt" | "rate_limited"
-        )
+            "context_length_exceeded" | "insufficient_quota" | "invalid_prompt"
+        ) || long_wait)
     {
         error.status = 400;
     }
@@ -513,22 +516,25 @@ async fn dispatch(State(state): State<ServerState>, request: Request<Body>) -> R
         Ok(Inference::Stream(mut stream)) => {
             let first = match context
                 .bounded(async {
-                    stream.next().await.unwrap_or_else(|| {
-                        Err(AdapterError::upstream(
+                    Ok(stream.next().await.unwrap_or_else(|| {
+                        Err(FrameError::Stream(AdapterError::upstream(
                             "The upstream event stream was empty.",
-                        ))
-                    })
+                        )))
+                    }))
                 })
                 .await
+                .unwrap_or_else(|error| Err(FrameError::Stream(error)))
             {
                 // The upstream accepted this request. Codex repeats an HTTP error
                 // far more often than a failed response, whatever the reason.
-                // A 4xx here came from an unaccepted recovery retry or local
-                // cancellation before any SSE headers were sent.
+                // Pre-accept errors came from an unaccepted recovery retry, and a
+                // 4xx here came from local cancellation before any SSE headers.
                 Err(error)
-                    if endpoint != Endpoint::Responses || matches!(error.status, 400..=499) =>
+                    if endpoint != Endpoint::Responses
+                        || error.is_pre_accept()
+                        || matches!(error.status(), 400..=499) =>
                 {
-                    let error = state.backend.end_long_wait(error, anthropic);
+                    let error = state.backend.end_long_wait(error.into_error(), anthropic);
                     return error_response(error, anthropic);
                 }
                 first => first,
@@ -590,7 +596,9 @@ async fn inference(
             let message = backend.complete_messages(payload, context).await?;
             if streaming {
                 Ok(Inference::Stream(Box::pin(futures_util::stream::iter(
-                    anthropic::events(&message)?.into_iter().map(Frame::encode),
+                    anthropic::events(&message)?
+                        .into_iter()
+                        .map(|event| Frame::encode(event).map_err(FrameError::from)),
                 ))))
             } else {
                 Ok(Inference::Json(message))
@@ -606,7 +614,7 @@ async fn inference(
 
 struct OutgoingEvents {
     inner: FrameStream,
-    first: Option<Result<Frame>>,
+    first: Option<std::result::Result<Frame, FrameError>>,
     responses: bool,
     response: Value,
     sequence: Option<u64>,
@@ -680,6 +688,7 @@ impl Stream for OutgoingEvents {
                 Poll::Ready(Some(Ok(frame.bytes)))
             }
             Err(error) => {
+                let error = error.into_error();
                 self.finished = true;
                 self.guard.take();
                 self.inner = Box::pin(futures_util::stream::empty());
@@ -741,11 +750,10 @@ mod tests {
             let created =
                 json!({"type":"response.created","sequence_number":4,"response":{"id":"resp"}});
             let first = Frame::encode(SseEvent::json("response.created", created)).unwrap();
+            let broke = AdapterError::upstream("The connection broke.").into();
+            let never = AdapterError::upstream("never reached").into();
             let events = OutgoingEvents {
-                inner: Box::pin(futures_util::stream::iter([
-                    Err(AdapterError::upstream("The connection broke.")),
-                    Err(AdapterError::upstream("never reached")),
-                ])),
+                inner: Box::pin(futures_util::stream::iter([Err(broke), Err(never)])),
                 first: Some(Ok(first)),
                 responses,
                 response: Value::Null,
@@ -781,5 +789,52 @@ mod tests {
         assert_eq!(permitted_origin(&headers).unwrap_err().status, 403);
         headers.insert("origin", "http://127.0.0.1:5001".parse().unwrap());
         assert!(permitted_origin(&headers).is_ok());
+    }
+
+    #[tokio::test]
+    async fn error_response_only_maps_long_wait_rate_limits_to_400_for_anthropic() {
+        for (code, message, anthropic, expected) in [
+            ("rate_limited", "Try again in 5 seconds.", true, 502),
+            ("rate_limited", "Rate limit reached.", true, 502),
+            ("rate_limited", "Try again in 5 seconds.", false, 502),
+            ("rate_limited", "Rate limit reached.", false, 502),
+            (
+                "rate_limited",
+                "Rate limit reached. Try again in 1800 seconds.",
+                true,
+                400,
+            ),
+            (
+                "rate_limited",
+                "Rate limit reached. Try again in 1800 seconds.",
+                false,
+                502,
+            ),
+            (
+                "context_length_exceeded",
+                "The prompt is too long.",
+                true,
+                400,
+            ),
+            (
+                "context_length_exceeded",
+                "The prompt is too long.",
+                false,
+                400,
+            ),
+            ("insufficient_quota", "Quota exceeded.", false, 400),
+            ("invalid_prompt", "Prompt rejected.", false, 400),
+        ] {
+            let error = AdapterError::new(502, code, message);
+            let response = error_response(error, anthropic);
+            assert_eq!(response.status().as_u16(), expected);
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["code"], code);
+            assert_eq!(body["error"]["type"], code);
+            assert_eq!(body["error"]["message"], message);
+            let has_type = body.get("type") == Some(&json!("error"));
+            assert_eq!(has_type, anthropic);
+        }
     }
 }

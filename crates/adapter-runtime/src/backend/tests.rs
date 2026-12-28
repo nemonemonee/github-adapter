@@ -2141,6 +2141,87 @@ async fn pre_output_recovery_retry_http_429_returns_http_error_instead_of_sse_fa
 }
 
 #[tokio::test]
+async fn pre_output_recovery_retry_http_503_returns_http_error_and_accepted_failure_stays_sse() {
+    for accepted_second in [false, true] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let (_fixture, backend) = github(vec![model("m", true)], move |_, _| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Reply::sse(&[
+                    json!({"type": "response.created", "response": {
+                        "id": "resp_failed", "status": "in_progress", "output": [],
+                    }}),
+                    encrypted_failure(),
+                ])
+                .header("x-request-id", "req_safe")
+            } else if accepted_second {
+                Reply::sse(&[
+                    json!({"type": "response.created", "response": {
+                        "id": "resp_second", "status": "in_progress", "output": [],
+                    }}),
+                    json!({"type": "response.failed", "response": {
+                        "id": "resp_second",
+                        "status": "failed",
+                        "output": [],
+                        "error": {
+                            "code": "server_error",
+                            "message": "Stream failed after accept.",
+                        },
+                    }}),
+                ])
+            } else {
+                Reply::json(json!({"error": {
+                    "code": "service_unavailable",
+                    "message": "Try again later.",
+                }}))
+                .status(503)
+            }
+        })
+        .await;
+        backend.set_encrypted_state_recovery(true);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = tokio::spawn(crate::server::serve(
+            listener,
+            backend.clone(),
+            crate::server::ServerOptions::default(),
+            shutdown.clone(),
+        ));
+        let mut payload = encrypted_input();
+        payload["stream"] = json!(true);
+        let reply = transport::client(true)
+            .unwrap()
+            .post(endpoint)
+            .timeout(Duration::from_secs(2))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        if accepted_second {
+            assert_eq!(reply.status(), 200);
+            let body = reply.text().await.unwrap();
+            assert!(body.contains("event: response.failed"));
+            assert!(body.contains("Stream failed after accept."));
+        } else {
+            assert_eq!(reply.status(), 503);
+            let error = reply.json::<Value>().await.unwrap();
+            assert_eq!(error["error"]["code"], "service_unavailable");
+            assert_eq!(error["error"]["message"], "Try again later.");
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            backend.health()["response_failures"][0]["recovery"],
+            "failed"
+        );
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn recovery_never_replays_visible_output_compaction_or_a_second_failure() {
     for kind in ["disabled", "visible", "compaction", "second", "http"] {
         let count = Arc::new(AtomicUsize::new(0));

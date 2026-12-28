@@ -1,10 +1,12 @@
 //! Send exactly one HTTP request on the selected binding. Recovery, if eligible,
 //! prepares a new body; it never changes the account, endpoint, or protocol.
 
+use super::stream::preserve_rate_limit;
 use super::{Backend, Binding, Prepared};
 use crate::context::RequestContext;
 use crate::rate_limit::{self, Limit};
 use crate::transport;
+use adapter_protocol::error::names_long_wait;
 use adapter_protocol::{AdapterError, Result, Value};
 use reqwest::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{RequestBuilder, Response};
@@ -200,6 +202,7 @@ impl Backend {
                 );
             }
             let error = error.described_by(&payload);
+            let error = preserve_rate_limit(self.profile, &payload, error);
             Err(if github { error } else { behind_mai(error) })
         }
         .await;
@@ -216,20 +219,122 @@ fn upstream_error(status: u16) -> AdapterError {
 }
 
 /// Unwrap an HTTP status embedded in an HTTP 500 upstream error message.
-fn behind_mai(error: AdapterError) -> AdapterError {
+fn behind_mai(mut error: AdapterError) -> AdapterError {
+    if error.status != 500 {
+        return error;
+    }
     let text = error.message.strip_prefix("Copilot API error (");
     let Some((status, reason)) = text.and_then(|text| text.split_once("): ")) else {
         return error;
     };
-    let status = status.parse().map_or(error.status, transport::error_status);
-    let code = match status {
-        429 => "rate_limit_exceeded",
-        // Map prompt-limit refusals so clients can compact instead of retrying.
-        400 if reason.starts_with("prompt token count of ") => "context_length_exceeded",
-        _ => "upstream_error",
+    let Ok(parsed) = status.parse::<u16>() else {
+        return error;
     };
-    let mut error = AdapterError::new(status, code, reason);
-    // Supply a brief retry hint when an unwrapped 429 carries no Retry-After.
-    error.retry_after = (status == 429).then_some(5);
+    let status = transport::error_status(parsed);
+    let reason = reason.to_owned();
+    let generic = matches!(
+        error.code.as_str(),
+        "internal_error" | "upstream_error" | "server_error"
+    );
+    if generic {
+        error.code = match status {
+            429 => "rate_limit_exceeded",
+            400 if reason.starts_with("prompt token count of ") => "context_length_exceeded",
+            _ => "upstream_error",
+        }
+        .to_owned();
+    }
+    error.status = status;
+    let default_wait = (status == 429 && !names_long_wait(&reason)).then_some(5);
+    error.retry_after = error.retry_after.or(default_wait);
+    error.message = reason;
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn behind_mai_unwraps_only_http_500_and_preserves_codes_and_waits() {
+        for (code, message, status, expected_code, expected_message, wait) in [
+            (
+                "internal_error",
+                "Copilot API error (429): Slow down.",
+                429,
+                "rate_limit_exceeded",
+                "Slow down.",
+                Some(5),
+            ),
+            (
+                "internal_error",
+                "Copilot API error (400): prompt token count of 300000 exceeds 272000",
+                400,
+                "context_length_exceeded",
+                "prompt token count of 300000 exceeds 272000",
+                None,
+            ),
+            (
+                "server_error",
+                "Copilot API error (504): Gateway timed out.",
+                504,
+                "upstream_error",
+                "Gateway timed out.",
+                None,
+            ),
+            (
+                "upstream_error",
+                "Copilot API error (429): Rate limit reached. Try again in 1800 seconds.",
+                429,
+                "rate_limit_exceeded",
+                "Rate limit reached. Try again in 1800 seconds.",
+                None,
+            ),
+            (
+                "invalid_prompt",
+                "Copilot API error (400): Prompt rejected.",
+                400,
+                "invalid_prompt",
+                "Prompt rejected.",
+                None,
+            ),
+            (
+                "insufficient_quota",
+                "Copilot API error (429): Out of quota.",
+                429,
+                "insufficient_quota",
+                "Out of quota.",
+                Some(5),
+            ),
+        ] {
+            let actual = behind_mai(AdapterError::new(500, code, message));
+            let mut expected = AdapterError::new(status, expected_code, expected_message);
+            expected.retry_after = wait;
+            assert_eq!(actual, expected, "{code}: {message}");
+        }
+
+        let mut outer_429 = AdapterError::new(
+            429,
+            "rate_limit_exceeded",
+            "Copilot API error (429): Slow down.",
+        );
+        outer_429.retry_after = Some(1800);
+        assert_eq!(behind_mai(outer_429.clone()), outer_429);
+
+        let mut existing_wait =
+            AdapterError::new(500, "internal_error", "Copilot API error (429): Slow down.");
+        existing_wait.retry_after = Some(120);
+        let unwrapped = behind_mai(existing_wait);
+        assert_eq!(unwrapped.status, 429);
+        assert_eq!(unwrapped.retry_after, Some(120));
+
+        for malformed in [
+            "Copilot API error (abc): detail",
+            "Copilot API error (): detail",
+            "Copilot API error (99999): detail",
+        ] {
+            let original = AdapterError::new(500, "internal_error", malformed);
+            assert_eq!(behind_mai(original.clone()), original);
+        }
+    }
 }

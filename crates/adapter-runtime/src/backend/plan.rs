@@ -76,14 +76,20 @@ impl Backend {
         let review_target = review
             .then(|| self.review_target(catalog, github))
             .transpose()?;
+        let tier = &request["service_tier"];
+        if self.profile == Profile::Freehand
+            && !tier.is_null()
+            && tier != "auto"
+            && tier != "default"
+        {
+            return Err(AdapterError::invalid(
+                "Unsupported service_tier for Freehand; use default or auto.",
+            ));
+        }
         let model = models::select(
             catalog,
             review_target.as_deref().or(alias).unwrap_or(requested),
-            if review {
-                &Value::Null
-            } else {
-                &request["service_tier"]
-            },
+            if review { &Value::Null } else { tier },
             github,
         )?;
         if kind.is_chat() && github && !model.direct_chat() {

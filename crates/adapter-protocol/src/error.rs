@@ -71,11 +71,19 @@ impl AdapterError {
 /// Whether a text like "Try again in 1800 seconds." or "Please try again in
 /// 2m30s." asks for over a minute. Plain numbers without a unit are treated as
 /// seconds.
-fn names_long_wait(text: &str) -> bool {
+pub fn names_long_wait(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
-    let Some((_, wait)) = text.split_once("try again in") else {
-        return false;
-    };
+    let mut haystack = text.as_str();
+    while let Some((_, wait)) = haystack.split_once("try again in") {
+        if let Some((total_ms, sub_ms)) = parse_wait(wait) {
+            return total_ms > 60_000 || (total_ms == 60_000 && sub_ms);
+        }
+        haystack = wait;
+    }
+    false
+}
+
+fn parse_wait(wait: &str) -> Option<(u64, bool)> {
     let mut rest = wait.trim_start();
     let mut total_ms = 0u64;
     let mut sub_ms = false;
@@ -90,7 +98,7 @@ fn names_long_wait(text: &str) -> bool {
         let (unit, tail) = after_space.split_at(unit_len);
         let unit_ms = match unit_millis(unit) {
             Some(ms) => ms,
-            None if !parsed && !after_space.starts_with(char::is_alphabetic) => 1_000,
+            None if !parsed && unit.is_empty() && bare_seconds(after_space) => 1_000,
             None => break,
         };
         let (part_ms, part_sub_ms) = scaled_ms(whole, frac, unit_ms);
@@ -100,10 +108,27 @@ fn names_long_wait(text: &str) -> bool {
         if unit.is_empty() {
             break;
         }
-        rest = next_component(tail);
+        rest = next_component(unit, tail);
     }
 
-    parsed && (total_ms > 60_000 || (total_ms == 60_000 && sub_ms))
+    parsed.then_some((total_ms, sub_ms))
+}
+
+fn bare_seconds(after_space: &str) -> bool {
+    let mut chars = after_space.chars();
+    match chars.next() {
+        None | Some('.' | ')' | ';' | '!' | '?') => true,
+        Some(',') => {
+            let tail = chars.as_str();
+            tail.starts_with(char::is_whitespace)
+                && tail
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| !ch.is_ascii_digit())
+        }
+        _ => false,
+    }
 }
 
 fn take_number(input: &str) -> Option<(u64, &str, &str)> {
@@ -117,6 +142,21 @@ fn take_number(input: &str) -> Option<(u64, &str, &str)> {
         whole = whole
             .saturating_mul(10)
             .saturating_add(u64::from(byte - b'0'));
+    }
+    if whole_len <= 3 {
+        while let Some(after_comma) = rest.strip_prefix(',').filter(|tail| {
+            let bytes = tail.as_bytes();
+            bytes.len() >= 3
+                && bytes[..3].iter().all(u8::is_ascii_digit)
+                && !bytes.get(3).is_some_and(u8::is_ascii_digit)
+        }) {
+            for byte in after_comma.bytes().take(3) {
+                whole = whole
+                    .saturating_mul(10)
+                    .saturating_add(u64::from(byte - b'0'));
+            }
+            rest = &after_comma[3..];
+        }
     }
     let frac = if let Some(after_dot) = rest
         .strip_prefix('.')
@@ -162,7 +202,16 @@ fn scaled_ms(whole: u64, frac: &str, unit_ms: u64) -> (u64, bool) {
     (total, !num.is_multiple_of(scale) || extra)
 }
 
-fn next_component(tail: &str) -> &str {
+fn next_component<'a>(unit: &str, tail: &'a str) -> &'a str {
+    let abbreviated = matches!(
+        unit,
+        "ms" | "s" | "sec" | "secs" | "m" | "min" | "mins" | "h" | "hr" | "hrs"
+    );
+    let tail = if abbreviated {
+        tail.strip_prefix('.').unwrap_or(tail)
+    } else {
+        tail
+    };
     let next = tail.trim_start();
     let next = next.strip_prefix(',').map_or(next, str::trim_start);
     next.strip_prefix("and")

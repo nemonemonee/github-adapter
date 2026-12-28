@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use adapter_protocol::compaction;
-use adapter_protocol::error::{AdapterError, Result};
+use adapter_protocol::error::{AdapterError, Result, names_long_wait};
 use adapter_protocol::identity::NativeStream;
 use adapter_protocol::json::{self, MAX_JSON_DEPTH, MAX_NUMBER_BYTES};
 use adapter_protocol::sse::{SseDecoder, SseEvent, StreamLimits};
@@ -936,17 +936,38 @@ fn codex_is_not_left_to_sit_out_a_long_wait_named_in_the_text() {
         ("Rate limit reached.", "rate_limit_exceeded"),
         ("Please try again in 1.5s.", "rate_limit_exceeded"),
         ("Try again in 500µs.", "rate_limit_exceeded"),
+        ("Try again in 70,000µs.", "rate_limit_exceeded"),
+        ("Try again in 100-200ms.", "rate_limit_exceeded"),
+        ("Try again in 100–200ms.", "rate_limit_exceeded"),
         ("Try again in 500ms.", "rate_limit_exceeded"),
         ("Try again in 60000ms.", "rate_limit_exceeded"),
         ("Try again in 61000ms.", "rate_limited"),
         ("Try again in 45 seconds.", "rate_limit_exceeded"),
         ("Try again in 60 seconds.", "rate_limit_exceeded"),
         ("Try again in 90 seconds.", "rate_limited"),
+        ("Try again in 1,5 minutes.", "rate_limit_exceeded"),
+        ("Try again in 1,800 seconds.", "rate_limited"),
         ("Try again in 60.", "rate_limit_exceeded"),
         ("Try again in 61.", "rate_limited"),
+        ("Try again in 61, please wait.", "rate_limited"),
+        ("Try again in 61, 200ms.", "rate_limit_exceeded"),
+        ("Try again in 02:30.", "rate_limit_exceeded"),
         ("Try again in 1m.", "rate_limit_exceeded"),
         ("Try again in 1m0s.", "rate_limit_exceeded"),
         ("Try again in 1m1s.", "rate_limited"),
+        ("Try again in 1m 1s.", "rate_limited"),
+        ("Try again in 1 minute, 1 second.", "rate_limited"),
+        ("Try again in 1 minute and 1 second.", "rate_limited"),
+        ("Try again in 1 min. 30 sec.", "rate_limited"),
+        (
+            "Try again in 30 seconds. 60 seconds is our limit.",
+            "rate_limit_exceeded",
+        ),
+        (
+            "Cannot try again in this tier; try again in 5 minutes.",
+            "rate_limited",
+        ),
+        ("Try again in 60.0001s.", "rate_limited"),
         ("Try again in 60.5s.", "rate_limited"),
         ("Try again in 1.5 minutes.", "rate_limited"),
         ("Try again in 5 minutes.", "rate_limited"),
@@ -960,6 +981,8 @@ fn codex_is_not_left_to_sit_out_a_long_wait_named_in_the_text() {
             "rate_limited",
         ),
     ] {
+        let long = code == "rate_limited";
+        assert_eq!(names_long_wait(message), long, "{message}");
         let failure = json!({"type": "error", "code": "rate_limit_exceeded", "message": message});
         let error = assert_status(NativeStream::new().push(event(failure)), 502);
         assert_eq!(

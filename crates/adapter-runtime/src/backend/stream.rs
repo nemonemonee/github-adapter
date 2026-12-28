@@ -7,12 +7,52 @@ use adapter_protocol::identity::NativeStream;
 use adapter_protocol::sse::SseEvent;
 use adapter_protocol::{AdapterError, Result, Value};
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt, TryStreamExt};
+use futures_util::{Stream, StreamExt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<SseEvent>> + Send + 'static>>;
-pub(crate) type FrameStream = Pin<Box<dyn Stream<Item = Result<Frame>> + Send + 'static>>;
+pub(crate) type FrameStream =
+    Pin<Box<dyn Stream<Item = std::result::Result<Frame, FrameError>> + Send + 'static>>;
+
+#[derive(Debug)]
+pub(crate) enum FrameError {
+    /// Failed before an upstream response stream was accepted.
+    PreAccept(AdapterError),
+    /// Failed after an upstream response stream was accepted.
+    Stream(AdapterError),
+}
+
+impl FrameError {
+    pub(crate) fn status(&self) -> u16 {
+        match self {
+            Self::PreAccept(error) | Self::Stream(error) => error.status,
+        }
+    }
+
+    pub(crate) fn is_pre_accept(&self) -> bool {
+        matches!(self, Self::PreAccept(_))
+    }
+
+    pub(crate) fn into_error(self) -> AdapterError {
+        match self {
+            Self::PreAccept(error) | Self::Stream(error) => error,
+        }
+    }
+
+    fn map(self, f: impl FnOnce(AdapterError) -> AdapterError) -> Self {
+        match self {
+            Self::PreAccept(error) => Self::PreAccept(f(error)),
+            Self::Stream(error) => Self::Stream(f(error)),
+        }
+    }
+}
+
+impl From<AdapterError> for FrameError {
+    fn from(error: AdapterError) -> Self {
+        Self::Stream(error)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct Frame {
@@ -28,7 +68,10 @@ impl Frame {
 }
 
 pub(super) fn events(stream: FrameStream) -> EventStream {
-    Box::pin(stream.map_ok(|frame| frame.event))
+    Box::pin(stream.map(|item| match item {
+        Ok(frame) => Ok(frame.event),
+        Err(error) => Err(error.into_error()),
+    }))
 }
 
 #[derive(Default)]
@@ -121,15 +164,42 @@ pub(super) fn resource_value(value: Value, usage: ResourceUse) -> Result<Value> 
 }
 
 pub(super) fn redacted_stream(stream: FrameStream, redaction: Redaction) -> FrameStream {
-    Box::pin(stream.map(move |event| event.map_err(|error| redaction.error(error))))
+    Box::pin(stream.map(move |item| item.map_err(|e| e.map(|err| redaction.error(err)))))
+}
+
+fn is_rate_limit_exceeded(body: &Value) -> bool {
+    let failure = body
+        .get("response")
+        .filter(|response| response.is_object())
+        .unwrap_or(body);
+    let nested = failure.get("error").filter(|error| error.is_object());
+    nested
+        .and_then(|error| error.get("code"))
+        .or_else(|| failure.get("code"))
+        .and_then(Value::as_str)
+        == Some("rate_limit_exceeded")
+}
+
+pub(super) fn preserve_rate_limit(
+    profile: super::Profile,
+    body: &Value,
+    mut error: AdapterError,
+) -> AdapterError {
+    if profile == super::Profile::Freehand
+        && error.code == "rate_limited"
+        && is_rate_limit_exceeded(body)
+    {
+        error.code = "rate_limit_exceeded".to_owned();
+    }
+    error
 }
 
 /// Freehand 0.1.6 substitutes any observed item.done snapshots for *all* of
 /// response.output. Hide the upstream's, which can be partial or repeated, and
 /// give it one validated list. Keep only opaque reasoning needed for the next turn.
-#[derive(Default)]
 pub(super) struct FreehandOutput {
     reasoning: BTreeMap<usize, Value>,
+    emit_items: bool,
 }
 
 impl FreehandOutput {
@@ -138,7 +208,9 @@ impl FreehandOutput {
         if event.kind == "response.output_item.done" {
             if let Some(data) = &mut event.data
                 && data["item"]["type"] == "reasoning"
-                && data["item"]["encrypted_content"].is_string()
+                && data["item"]["encrypted_content"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
                 && let Some(index) = data["output_index"]
                     .as_u64()
                     .and_then(|n| usize::try_from(n).ok())
@@ -153,7 +225,10 @@ impl FreehandOutput {
         {
             for (index, content) in std::mem::take(&mut self.reasoning) {
                 let item = &mut data["response"]["output"][index];
-                if item["type"] == "reasoning" && item["encrypted_content"].is_null() {
+                if item["type"] == "reasoning"
+                    && (item["encrypted_content"].is_null()
+                        || item["encrypted_content"].as_str() == Some(""))
+                {
                     item["encrypted_content"] = content;
                 }
             }
@@ -186,9 +261,12 @@ pub(super) enum Mode {
 }
 
 impl Mode {
-    pub(super) fn native(profile: super::Profile) -> Self {
+    pub(super) fn native(profile: super::Profile, emit_items: bool) -> Self {
         Self::Native {
-            freehand: (profile == super::Profile::Freehand).then(FreehandOutput::default),
+            freehand: (profile == super::Profile::Freehand).then(|| FreehandOutput {
+                reasoning: BTreeMap::new(),
+                emit_items,
+            }),
             state: Box::default(),
         }
     }
@@ -219,7 +297,14 @@ impl Mode {
         let mut ready = Vec::with_capacity(events.len());
         for mut event in events {
             let terminal = if let Self::Native { state, freehand } = self {
-                event = state.push(event)?;
+                let keep_rate_limit =
+                    freehand.is_some() && event.data.as_ref().is_some_and(is_rate_limit_exceeded);
+                event = state.push(event).map_err(|mut error| {
+                    if keep_rate_limit && error.code == "rate_limited" {
+                        error.code = "rate_limit_exceeded".to_owned();
+                    }
+                    error
+                })?;
                 if event.done
                     || freehand
                         .as_mut()
@@ -275,7 +360,7 @@ impl Mode {
         match self {
             Self::Native { state, freehand } => {
                 state.finish()?;
-                if freehand.is_some() {
+                if freehand.as_ref().is_some_and(|view| view.emit_items) {
                     ready = FreehandOutput::items(&terminal);
                 }
             }
@@ -439,4 +524,106 @@ pub(super) fn validate_chat_completion(value: &Value) -> Result<()> {
         }
     }
     validate_direct_usage(value.get("usage"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Profile;
+    use serde_json::json;
+
+    #[test]
+    fn freehand_mode_skips_item_events_when_buffered_and_ignores_empty_ciphertext() {
+        for emit_items in [false, true] {
+            let mut mode = Mode::native(Profile::Freehand, emit_items);
+            let mut pending = None;
+            let events = vec![
+                SseEvent::json(
+                    "response.output_item.done",
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": {
+                            "id": "rs_0",
+                            "type": "reasoning",
+                            "summary": [],
+                            "encrypted_content": "opaque-keep",
+                        },
+                    }),
+                ),
+                SseEvent::json(
+                    "response.output_item.done",
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": {
+                            "id": "rs_0",
+                            "type": "reasoning",
+                            "summary": [],
+                            "encrypted_content": "",
+                        },
+                    }),
+                ),
+                SseEvent::json(
+                    "response.output_item.done",
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": 1,
+                        "item": {
+                            "id": "rs_1",
+                            "type": "reasoning",
+                            "summary": [],
+                            "encrypted_content": "",
+                        },
+                    }),
+                ),
+                SseEvent::json(
+                    "response.completed",
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp",
+                            "status": "completed",
+                            "output": [
+                                {"id": "rs_0", "type": "reasoning", "summary": []},
+                                {"id": "rs_1", "type": "reasoning", "summary": []},
+                            ],
+                        },
+                    }),
+                ),
+            ];
+            assert!(mode.batch(events, &mut pending).unwrap().is_empty());
+            let finished = mode.finish(pending).unwrap();
+            assert_eq!(finished.len(), if emit_items { 3 } else { 1 });
+            let terminal = terminal_value(finished.into_iter().next_back().unwrap()).unwrap();
+            assert_eq!(terminal["output"][0]["encrypted_content"], "opaque-keep");
+            assert!(terminal["output"][1].get("encrypted_content").is_none());
+        }
+    }
+
+    #[test]
+    fn freehand_native_mode_preserves_in_stream_rate_limit_exceeded() {
+        for (profile, expected) in [
+            (Profile::Freehand, "rate_limit_exceeded"),
+            (Profile::Standard, "rate_limited"),
+        ] {
+            let mut mode = Mode::native(profile, true);
+            let mut pending = None;
+            let failure = SseEvent::json(
+                "response.failed",
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "error": {
+                            "code": "rate_limit_exceeded",
+                            "message": "Rate limit reached. Try again in 1800 seconds.",
+                        },
+                    },
+                }),
+            );
+            let error = mode.batch(vec![failure], &mut pending).unwrap_err();
+            assert_eq!(error.status, 502);
+            assert_eq!(error.code, expected);
+        }
+    }
 }

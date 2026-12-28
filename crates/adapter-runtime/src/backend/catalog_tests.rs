@@ -297,6 +297,145 @@ async fn a_limited_model_list_leaves_the_known_models_in_use() {
 }
 
 #[tokio::test]
+async fn mai_catalog_429_never_authorizes_stale_models() {
+    for wrapped in [false, true] {
+        for expired_inference in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let fixture = Fixture::start(move |request, _| match request.path.as_str() {
+                "/" => Reply::json(json!({"message": "MAI LLM Proxy server is running"})),
+                "/v1/models" if count.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    Reply::json(json!({"data": [{"id": "m"}]}))
+                }
+                "/v1/models" if wrapped => Reply::json(json!({
+                    "error": {
+                        "message": "Copilot API error (429): Slow down.",
+                        "code": "internal_error",
+                    }
+                }))
+                .status(500),
+                "/v1/models" => Reply::json(json!({"error": {"message": "Slow down."}}))
+                    .status(429)
+                    .header("Retry-After", "60"),
+                _ => panic!("Stale MAI metadata must not authorize inference"),
+            })
+            .await;
+            let cache = CacheFile::new(&json!({"models": [{"slug": "m"}]}));
+            let backend = Backend::connect(
+                BackendConfig::Mai {
+                    upstream: fixture.origin.to_string(),
+                    models_cache: cache.path.clone(),
+                },
+                context(),
+            )
+            .await
+            .unwrap();
+            if expired_inference {
+                backend.catalog.lock().await.as_mut().unwrap().expires_at = Instant::now();
+            } else {
+                let error = backend.model_catalog(&context()).await.unwrap_err();
+                assert_eq!(error.status, 429);
+                assert!(backend.catalog.lock().await.is_none());
+            }
+            let error = backend
+                .complete_responses(json!({"model": "m", "input": "hello"}), context())
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, 429);
+            assert!(backend.catalog.lock().await.is_none());
+            assert!(
+                fixture
+                    .requests()
+                    .iter()
+                    .all(|request| request.method != "POST")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn github_429_fallback_survives_504_caps_ttl_and_respects_auth_and_force() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let fixture = Fixture::start(move |request, origin| match request.path.as_str() {
+        "/user" => Reply::json(json!({"login": "user"})),
+        "/copilot_internal/v2/token" => Reply::json(authorization(origin, "fixture-service")),
+        "/models" => match count.fetch_add(1, Ordering::SeqCst) {
+            0 => Reply::json(json!({"data": [model("m", true)]})),
+            1 => Reply::json(json!({"error": {"message": "timed out"}})).status(504),
+            _ => Reply::json(json!({"error": {"message": "Too many requests."}}))
+                .status(429)
+                .header("Retry-After", "10"),
+        },
+        "/responses" => Reply::json(response("answered", "ok")),
+        _ => panic!("Unexpected request"),
+    })
+    .await;
+    let backend = connect(&fixture).await;
+    backend.catalog.lock().await.as_mut().unwrap().expires_at = Instant::now();
+    let stale = backend.model_catalog(&context()).await.unwrap();
+    assert_eq!(stale["catalog_stale"], true);
+    assert!(backend.catalog.lock().await.is_none());
+
+    let before = Instant::now();
+    let reused = backend.model_catalog(&context()).await.unwrap();
+    let after = Instant::now();
+    assert!(reused.get("catalog_stale").is_none());
+    let expires = backend.catalog.lock().await.as_ref().unwrap().expires_at;
+    assert!(expires >= before + Duration::from_secs(1));
+    assert!(expires <= after + Duration::from_secs(10));
+    backend
+        .complete_responses(json!({"model": "m", "input": "hello"}), context())
+        .await
+        .unwrap();
+    let forced = backend.models(&context(), true).await.err().unwrap();
+    assert_eq!(forced.status, 429);
+
+    for auth_status in [401, 403] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let fixture = Fixture::start(move |request, origin| match request.path.as_str() {
+            "/user" => Reply::json(json!({"login": "user"})),
+            "/copilot_internal/v2/token" => Reply::json(authorization(origin, "fixture-service")),
+            "/models" => match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Reply::json(json!({"data": [model("m", true)]})),
+                1 => Reply::json(json!({"error": {"message": "denied"}})).status(auth_status),
+                _ => Reply::json(json!({"error": {"message": "Too many requests."}}))
+                    .status(429)
+                    .header("Retry-After", "60"),
+            },
+            _ => panic!("Denied account must not infer"),
+        })
+        .await;
+        let backend = connect(&fixture).await;
+        backend.catalog.lock().await.as_mut().unwrap().expires_at = Instant::now();
+        assert_eq!(
+            backend.model_catalog(&context()).await.unwrap_err().status,
+            auth_status
+        );
+        assert!(backend.display_catalog.read().unwrap().is_none());
+        assert_eq!(
+            backend.model_catalog(&context()).await.unwrap_err().status,
+            429
+        );
+        assert_eq!(
+            backend
+                .complete_responses(json!({"model": "m", "input": "hello"}), context())
+                .await
+                .unwrap_err()
+                .status,
+            429
+        );
+        assert!(
+            fixture
+                .requests()
+                .iter()
+                .all(|request| request.method != "POST")
+        );
+    }
+}
+
+#[tokio::test]
 async fn rejected_metadata_headers_never_turn_into_stale_successes_or_inference() {
     for status in [401, 403, 429] {
         for reject_token in [false, true] {

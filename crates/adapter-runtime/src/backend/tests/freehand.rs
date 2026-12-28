@@ -438,3 +438,125 @@ async fn dispatch_uses_the_same_reasoning_levels_as_the_picker() {
     );
     assert_eq!(inference_requests(&fixture).len(), 1);
 }
+
+#[tokio::test]
+async fn service_tier_rejects_priority_and_invalid_values_even_with_fast_variant() {
+    let mut fast = worker(&format!("{ASTRA}-fast"), true, json!(["high", "max"]));
+    fast["supported_endpoints"] = json!(["/responses"]);
+    let (fixture, backend) = github_for(Profile::Freehand, vec![astra(), fast], |request, _| {
+        assert_eq!(request.json()["model"], ASTRA);
+        assert!(request.json().get("service_tier").is_none());
+        Reply::sse(&[json!({
+            "type": "response.completed",
+            "response": response("tier", "ok"),
+        })])
+    })
+    .await;
+    for rejected in [json!("priority"), json!("bogus"), json!(123)] {
+        let mut body = prompt("tier");
+        body["service_tier"] = rejected;
+        let error = backend
+            .complete_responses(body, context())
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 400);
+    }
+    assert!(inference_requests(&fixture).is_empty());
+    for accepted in [Value::Null, json!("auto"), json!("default")] {
+        let mut body = prompt("tier");
+        body["service_tier"] = accepted;
+        backend.complete_responses(body, context()).await.unwrap();
+    }
+    assert_eq!(inference_requests(&fixture).len(), 3);
+}
+
+#[tokio::test]
+async fn empty_encrypted_content_does_not_overwrite_or_fabricate_reasoning_ciphertext() {
+    for (first, second, terminal_content, expected) in [
+        (Some("opaque"), Some(""), None, Some("opaque")),
+        (Some(""), None, None, None),
+        (Some("opaque"), None, Some(""), Some("opaque")),
+    ] {
+        let (_fixture, backend) = github_for(Profile::Freehand, vec![astra()], move |_, _| {
+            let mut events = vec![json!({
+                "type": "response.created",
+                "response": {"id": "resp", "status": "in_progress", "output": []},
+            })];
+            for content in [first, second].into_iter().flatten() {
+                events.push(json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "id": "rs",
+                        "type": "reasoning",
+                        "summary": [],
+                        "encrypted_content": content,
+                    },
+                }));
+            }
+            let mut reasoning = json!({"id": "rs", "type": "reasoning", "summary": []});
+            if let Some(content) = terminal_content {
+                reasoning["encrypted_content"] = json!(content);
+            }
+            let mut completed = response("resp", "done");
+            let message = completed["output"][0].take();
+            completed["output"] = json!([reasoning, message]);
+            events.push(json!({"type": "response.completed", "response": completed}));
+            Reply::sse(&events)
+        })
+        .await;
+        let result = backend
+            .complete_responses(prompt("cipher"), context())
+            .await
+            .unwrap();
+        assert_eq!(
+            result["output"][0]
+                .get("encrypted_content")
+                .and_then(Value::as_str),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn in_stream_long_wait_rate_limit_keeps_rate_limit_exceeded_for_freehand() {
+    let message = "Rate limit reached. Try again in 1800 seconds.";
+    for (profile, expected_code) in [
+        (Profile::Freehand, "rate_limit_exceeded"),
+        (Profile::Standard, "rate_limited"),
+    ] {
+        for streaming in [false, true] {
+            let (_fixture, backend) = github_for(profile, vec![astra()], move |_, _| {
+                Reply::sse(&[json!({
+                    "type": "response.failed",
+                    "response": {
+                        "id": "limited",
+                        "status": "failed",
+                        "output": [],
+                        "error": {
+                            "code": "rate_limit_exceeded",
+                            "message": message,
+                        },
+                    },
+                })])
+            })
+            .await;
+            let error = if streaming {
+                let mut stream = backend
+                    .clone()
+                    .stream_responses(prompt("limited"), context())
+                    .await
+                    .unwrap();
+                stream.next().await.unwrap().unwrap_err()
+            } else {
+                backend
+                    .complete_responses(prompt("limited"), context())
+                    .await
+                    .unwrap_err()
+            };
+            assert_eq!(error.status, 502);
+            assert_eq!(error.code, expected_code);
+            assert_eq!(error.message, message);
+        }
+    }
+}

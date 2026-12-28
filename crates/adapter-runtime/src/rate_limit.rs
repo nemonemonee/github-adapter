@@ -119,6 +119,13 @@ impl Cooldown {
         }
     }
 
+    pub(crate) fn remaining(&self, limit: &Limit) -> Duration {
+        let windows = self.lock();
+        let now = Instant::now();
+        let seconds = windows.get(limit).map_or(0, |window| window.remaining(now));
+        Duration::from_secs(seconds)
+    }
+
     pub(crate) fn check(&self, limit: &Limit) -> Result<()> {
         let windows = self.lock();
         let now = Instant::now();
@@ -206,5 +213,7 @@ mod tests {
         assert_eq!((left(&Limit::Catalog), left(&Limit::SignIn)), (None, None));
         cooldown.record(Limit::SignIn, Some(60));
         assert_eq!((left(&Limit::SignIn), left(&free)), (Some(60), Some(30)));
+        assert_eq!(cooldown.remaining(&Limit::Catalog), Duration::ZERO);
+        assert!(cooldown.remaining(&Limit::SignIn) > Duration::ZERO);
     }
 }

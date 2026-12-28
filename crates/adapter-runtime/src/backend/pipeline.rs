@@ -2,7 +2,7 @@
 
 use super::recovery::Recovery;
 use super::stream::{Mode, OutputBudget, redacted_stream};
-use super::{Backend, FrameStream, Operation, Prepared};
+use super::{Backend, FrameError, FrameStream, Operation, Prepared};
 use crate::context::{CancelOnDrop, RequestContext};
 use crate::transport;
 use adapter_protocol::sse::{SseDecoder, SseEvent};
@@ -81,7 +81,7 @@ impl Backend {
             }
             Incoming::new(
                 response,
-                Mode::native(self.profile),
+                Mode::native(self.profile, true),
                 context,
                 "Responses stream",
             )
@@ -116,7 +116,10 @@ impl Backend {
                         drop(incoming);
                         prelude.clear();
                         budget = OutputBudget::default();
-                        incoming = self.native_stream(&mut prepared, &context).await?;
+                        incoming = self
+                            .native_stream(&mut prepared, &context)
+                            .await
+                            .map_err(FrameError::PreAccept)?;
                         continue;
                     }
                     Err(error) => {
