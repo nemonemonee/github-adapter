@@ -93,6 +93,8 @@ package is blocked on a managed computer, use its approved software process.
 ## Update
 
 1. Quit the adapter and confirm `github-adapter status` reports it stopped.
+   Also close Freehand and any terminal running a foreground adapter command
+   (`status` and `stop` do not detect foreground `freehand` or `github` runs).
 2. If images are enabled, close Codex so its image helper releases the executable.
 3. Verify the new package.
 4. On Windows, run the new bundled installer. On Mac, replace the complete app bundle.

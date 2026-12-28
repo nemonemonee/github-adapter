@@ -248,7 +248,7 @@ fn help(text: String) -> String {
     };
     match text.find("Usage:") {
         Some(start) => format!(
-            "{HOST_HELP}\n{desktop}\n\nForeground/serving options:\n  github-adapter freehand [--preferred-model ID] [--port PORT]\n  Print Freehand connection JSON and serve personal GitHub Responses. Default: gpt-6.3-astra.\n\n{}",
+            "{HOST_HELP}\n{desktop}\n\nForeground/serving options:\n  github-adapter freehand [--preferred-model ID] [--port PORT]\n  Print Freehand connection JSON and serve personal GitHub Responses. Default model order: gpt-6.3-astra, gpt-6-astra, gpt-5.6-sol.\n\n{}",
             &text[start..]
         ),
         None => text,

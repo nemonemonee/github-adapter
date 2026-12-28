@@ -77,7 +77,7 @@ impl Launch {
     name = "github-adapter",
     version,
     about = "GitHub Adapter native command-line tools",
-    long_about = "Foreground loopback serving and account/client management. Use freehand for a personal GitHub Responses gateway and ready-to-copy Freehand settings (default gpt-6.3-astra; override with --preferred-model). Explicit auto discovers existing providers, configures Codex, then launches Codex; serve/mai/github do not configure or launch without flags. Keep foreground modes running. For the native tray host, open the GitHub Adapter desktop shortcut; status, open, and stop control its authenticated current-user instance."
+    long_about = "Foreground loopback serving and account/client management. Use freehand for a personal GitHub Responses gateway and ready-to-copy Freehand settings (default order: gpt-6.3-astra, gpt-6-astra, gpt-5.6-sol; override with --preferred-model). Explicit auto discovers existing providers, configures Codex, then launches Codex; serve/mai/github do not configure or launch without flags. Keep foreground modes running. For the native tray host, open the GitHub Adapter desktop shortcut; status, open, and stop control its authenticated current-user instance."
 )]
 struct Arguments {
     #[arg(value_enum)]

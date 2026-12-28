@@ -48,7 +48,7 @@ replay $policy/src/lib.rt
 check $policy/check/main.rt replay
 EOF
         bash reference/stage0/stage0.sh --unproved "$work/crates" "$work/check"
-        if [[ ! -f $WORK/stubs || -s $WORK/stubs ]] || grep -Eq '^skipped [0-9]+ (replay|check)::' "$WORK/skipped"; then
+        if [[ ! -f $WORK/stubs || -s $WORK/stubs || ! -f $WORK/skipped ]] || grep -Eq '^skipped [0-9]+ (replay|check)::' "$WORK/skipped"; then
             echo 'Incomplete Rattle test executable; refusing to run it.' >&2
             exit 1
         fi
