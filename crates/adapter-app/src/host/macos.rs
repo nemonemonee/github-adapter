@@ -406,11 +406,14 @@ pub fn claim_desktop(
         Err(error) if error.code == "host_not_running" => {}
         Err(error) => return Err(error),
     }
-    let _guard = start_guard(&endpoint, limits.request)?;
+    let guard = start_guard(&endpoint, limits.request)?;
     match runtime.block_on(client.request(&specification.request())) {
-        Ok(response) => Ok(DesktopClaim::Reused(
-            runtime.block_on(client.wait_result(response, limits.outcome()))?,
-        )),
+        Ok(response) => {
+            drop(guard);
+            Ok(DesktopClaim::Reused(runtime.block_on(
+                client.wait_result(response, limits.outcome()),
+            )?))
+        }
         Err(error) if error.code == "host_not_running" => {
             clear_stale(&endpoint)?;
             let _entered = runtime.enter();
@@ -436,9 +439,10 @@ pub fn start_with(
             Err(error) if error.code == "host_not_running" => {}
             Err(error) => return Err(error),
         }
-        let _guard = start_guard(&endpoint, limits.request)?;
+        let guard = start_guard(&endpoint, limits.request)?;
         match runtime.block_on(client.request(&request)) {
             Ok(response) => {
+                drop(guard);
                 return runtime.block_on(client.wait_result(response, limits.outcome()));
             }
             Err(error) if error.code == "host_not_running" => {}
@@ -450,6 +454,7 @@ pub fn start_with(
         loop {
             match runtime.block_on(client.request(&request)) {
                 Ok(response) => {
+                    drop(guard);
                     return runtime.block_on(client.wait_result(response, limits.outcome()));
                 }
                 Err(error) if error.code == "host_not_running" => {}
