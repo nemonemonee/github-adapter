@@ -68,16 +68,111 @@ impl AdapterError {
     }
 }
 
-/// Whether a text like "Try again in 1800 seconds." asks for over a minute. The
-/// unit doesn't matter: a wait given in milliseconds needs no exact timing.
+/// Whether a text like "Try again in 1800 seconds." or "Please try again in
+/// 2m30s." asks for over a minute. Plain numbers without a unit are treated as
+/// seconds.
 fn names_long_wait(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     let Some((_, wait)) = text.split_once("try again in") else {
         return false;
     };
-    let digits = wait.trim_start().chars().take_while(char::is_ascii_digit);
-    let number = digits.collect::<String>().parse::<u64>();
-    number.is_ok_and(|number| number > 60)
+    let mut rest = wait.trim_start();
+    let mut total_ms = 0u64;
+    let mut sub_ms = false;
+    let mut parsed = false;
+
+    while let Some((whole, frac, after_num)) = take_number(rest) {
+        let after_space = after_num.trim_start();
+        let unit_len = after_space
+            .bytes()
+            .take_while(u8::is_ascii_alphabetic)
+            .count();
+        let (unit, tail) = after_space.split_at(unit_len);
+        let unit_ms = match unit_millis(unit) {
+            Some(ms) => ms,
+            None if !parsed && !after_space.starts_with(char::is_alphabetic) => 1_000,
+            None => break,
+        };
+        let (part_ms, part_sub_ms) = scaled_ms(whole, frac, unit_ms);
+        total_ms = total_ms.saturating_add(part_ms);
+        sub_ms |= part_sub_ms;
+        parsed = true;
+        if unit.is_empty() {
+            break;
+        }
+        rest = next_component(tail);
+    }
+
+    parsed && (total_ms > 60_000 || (total_ms == 60_000 && sub_ms))
+}
+
+fn take_number(input: &str) -> Option<(u64, &str, &str)> {
+    let whole_len = input.bytes().take_while(u8::is_ascii_digit).count();
+    if whole_len == 0 {
+        return None;
+    }
+    let (whole_str, mut rest) = input.split_at(whole_len);
+    let mut whole = 0u64;
+    for byte in whole_str.bytes() {
+        whole = whole
+            .saturating_mul(10)
+            .saturating_add(u64::from(byte - b'0'));
+    }
+    let frac = if let Some(after_dot) = rest
+        .strip_prefix('.')
+        .filter(|tail| tail.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        let (frac, tail) = after_dot.split_at(frac_len);
+        rest = tail;
+        frac
+    } else {
+        ""
+    };
+    Some((whole, frac, rest))
+}
+
+fn unit_millis(unit: &str) -> Option<u64> {
+    match unit {
+        "ms" | "millisecond" | "milliseconds" => Some(1),
+        "s" | "sec" | "secs" | "second" | "seconds" => Some(1_000),
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(60_000),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some(3_600_000),
+        "d" | "day" | "days" => Some(86_400_000),
+        _ => None,
+    }
+}
+
+fn scaled_ms(whole: u64, frac: &str, unit_ms: u64) -> (u64, bool) {
+    let mut rem = 0u128;
+    let mut scale = 1u128;
+    let mut extra = false;
+    for byte in frac.bytes() {
+        let digit = u128::from(byte - b'0');
+        if scale < 1_000_000_000 {
+            rem = rem * 10 + digit;
+            scale *= 10;
+        } else if digit != 0 {
+            extra = true;
+        }
+    }
+    let num = rem * u128::from(unit_ms);
+    let frac_ms = (num / scale) as u64;
+    let total = whole.saturating_mul(unit_ms).saturating_add(frac_ms);
+    (total, !num.is_multiple_of(scale) || extra)
+}
+
+fn next_component(tail: &str) -> &str {
+    let next = tail.trim_start();
+    let next = next.strip_prefix(',').map_or(next, str::trim_start);
+    next.strip_prefix("and")
+        .filter(|after| {
+            after
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_whitespace)
+        })
+        .map_or(next, str::trim_start)
 }
 
 impl fmt::Display for AdapterError {

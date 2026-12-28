@@ -250,6 +250,10 @@ impl Mode {
                         let data = event
                             .data
                             .ok_or_else(|| AdapterError::upstream("Missing Chat chunk."))?;
+                        if event.kind == "error" {
+                            let error = AdapterError::upstream("The Chat stream failed.");
+                            return Err(error.described_by(&data));
+                        }
                         ready.extend(state.feed(&data)?);
                     }
                     Self::Direct(state) => {

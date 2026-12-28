@@ -275,14 +275,16 @@ fn contains_image(payload: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|messages| {
             messages.iter().any(|message| {
-                message
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|parts| {
-                        parts.iter().any(|part| {
-                            matches!(part["type"].as_str(), Some("input_image" | "image_url"))
+                ["content", "output"].into_iter().any(|field| {
+                    message
+                        .get(field)
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                matches!(part["type"].as_str(), Some("input_image" | "image_url"))
+                            })
                         })
-                    })
+                })
             })
         })
 }

@@ -214,6 +214,22 @@ async fn upstream_request(mut stream: TcpStream, state: Arc<FixtureState>) {
                 }
                 return;
             }
+            let prompt = request["input"]
+                .as_str()
+                .or_else(|| request["input"][0]["content"].as_str());
+            if prompt == Some("rate-limited") {
+                let error = json!({
+                    "code": "rate_limit_exceeded",
+                    "message": "Rate limit reached. Try again in 1800 seconds.",
+                });
+                let failed =
+                    json!({"id": "limited", "status": "failed", "output": [], "error": error});
+                let event =
+                    json!({"type": "response.failed", "sequence_number": 1, "response": failed});
+                let event = format!("data: {event}\n\n");
+                send(&mut stream, event.as_bytes(), "text/event-stream").await;
+                return;
+            }
             let item = json!({"id": format!("item-{count}"), "type": "message", "role": "assistant", "status": "completed",
                 "content": [{"type": "output_text", "text": "fixture answer", "annotations": []}]});
             let resource = json!({"id": format!("response-{count}"), "object": "response", "model": "fixture-model",
@@ -350,6 +366,52 @@ async fn a_refusal_reaches_the_client_with_the_upstream_code_and_message() {
             "id": null, "object": "response", "status": "failed", "output": [],
             "error": {"code": "context_length_exceeded", "message": "The prompt is too long."},
         }})
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn in_stream_long_wait_rate_limit_returns_non_retryable_400_on_messages() {
+    let fixture = Fixture::new(ServerOptions::default()).await;
+    for stream in [false, true] {
+        let response = fixture
+            .client
+            .post(format!("{}/v1/messages", fixture.endpoint))
+            .json(&json!({
+                "model": "fixture-model",
+                "messages": [{"role": "user", "content": "rate-limited"}],
+                "max_tokens": 32,
+                "stream": stream,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 400, "stream={stream}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "rate_limited");
+        assert_eq!(body["error"]["code"], "rate_limited");
+        assert_eq!(
+            body["error"]["message"],
+            "Rate limit reached. Try again in 1800 seconds."
+        );
+    }
+    let streamed = fixture
+        .client
+        .post(format!("{}/v1/responses", fixture.endpoint))
+        .json(&json!({"model": "fixture-model", "input": "rate-limited", "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(streamed.status().as_u16(), 200);
+    let body = streamed.text().await.unwrap();
+    let (kind, data) = body.trim_end().split_once("\ndata: ").unwrap();
+    assert_eq!(kind, "event: response.failed");
+    let event: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(event["response"]["error"]["code"], "rate_limited");
+    assert_eq!(
+        event["response"]["error"]["message"],
+        "Rate limit reached. Try again in 1800 seconds."
     );
     fixture.stop().await;
 }

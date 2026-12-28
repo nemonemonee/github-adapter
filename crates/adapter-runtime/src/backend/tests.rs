@@ -526,6 +526,83 @@ async fn native_requests_respect_exact_fast_models_caps_and_selected_headers() {
 }
 
 #[tokio::test]
+async fn tool_result_images_set_copilot_vision_header() {
+    let (fixture, backend) = github(vec![model("m", true)], |request, _| {
+        assert_eq!(request.path, "/responses");
+        Reply::sse(&[json!({
+            "type": "response.completed",
+            "response": response("resp_vision", "done"),
+        })])
+    })
+    .await;
+    let claude = json!({
+        "model": "m",
+        "max_tokens": 32,
+        "messages": [
+            {"role": "user", "content": "Read image.png"},
+            {"role": "assistant", "content": [{
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "Read",
+                "input": {"file_path": "image.png"},
+            }]},
+            {"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": [
+                    {"type": "text", "text": "image.png"},
+                    {"type": "image", "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "iVBORw0KGgo=",
+                    }},
+                ],
+            }]},
+        ],
+    });
+    backend.complete_messages(claude, context()).await.unwrap();
+    backend
+        .complete_responses(
+            json!({
+                "model": "m",
+                "store": false,
+                "input": [
+                    {"role": "user", "content": "Inspect screenshot"},
+                    {"type": "function_call", "call_id": "call_1", "name": "view_image", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": [
+                        {"type": "input_image", "image_url": "https://example.invalid/view.png"},
+                    ]},
+                ],
+            }),
+            context(),
+        )
+        .await
+        .unwrap();
+    backend
+        .complete_responses(
+            json!({
+                "model": "m",
+                "store": false,
+                "input": [
+                    {"role": "user", "content": "Run command"},
+                    {"type": "function_call", "call_id": "call_2", "name": "shell", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_2", "output": [
+                        {"type": "input_text", "text": "ok"},
+                    ]},
+                ],
+            }),
+            context(),
+        )
+        .await
+        .unwrap();
+    let calls = inference_requests(&fixture);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].headers["copilot-vision-request"], "true");
+    assert_eq!(calls[1].headers["copilot-vision-request"], "true");
+    assert!(!calls[2].headers.contains_key("copilot-vision-request"));
+}
+
+#[tokio::test]
 async fn unavailable_models_fast_tiers_reasoning_and_state_reject_before_inference() {
     let mut record = model("m", true);
     record["capabilities"]["supports"]["reasoning_effort"] = json!(false);
@@ -1273,6 +1350,37 @@ async fn a_failed_reply_keeps_the_upstream_code_and_message_on_every_route() {
 }
 
 #[tokio::test]
+async fn chat_bridge_flat_error_event_keeps_upstream_code_and_message() {
+    for (upstream, expected) in [
+        ("insufficient_quota", "insufficient_quota"),
+        (
+            "model_max_prompt_tokens_exceeded",
+            "context_length_exceeded",
+        ),
+    ] {
+        let (_fixture, backend) = github(vec![model("m", false)], move |_, _| {
+            let body = format!(
+                "event: error\ndata: {}\n\n",
+                json!({"type": "error", "code": upstream, "message": "The reason."})
+            );
+            Reply::raw(200, "text/event-stream", body.into_bytes())
+        })
+        .await;
+        let error = backend
+            .clone()
+            .stream_responses(json!({"model": "m", "input": "x"}), context())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (502, expected));
+        assert_eq!(error.message, "The reason.");
+        assert_eq!(backend.history.statistics().unwrap()["entries"], 0);
+    }
+}
+
+#[tokio::test]
 async fn an_http_failure_without_json_still_reports_its_status() {
     let (_fixture, backend) = github(vec![model("m", true)], |_, _| {
         Reply::raw(503, "text/html", b"<p>Service unavailable</p>".to_vec())
@@ -1961,6 +2069,74 @@ async fn opted_in_encrypted_failure_recovery_works_for_unary_and_stream_and_is_p
                 .contains("ciphertext-must-not-be-logged")
         );
         assert!(!failures.to_string().contains("visible input"));
+    }
+}
+
+#[tokio::test]
+async fn pre_output_recovery_retry_http_429_returns_http_error_instead_of_sse_failure() {
+    for (wait, kept, reason) in [
+        ("30", true, "Wait."),
+        ("1800", false, "Wait. The advised wait is 30 minutes."),
+    ] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let (_fixture, backend) = github(vec![model("m", true)], move |_, _| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Reply::sse(&[
+                    json!({"type": "response.created", "response": {
+                        "id": "resp_failed", "status": "in_progress", "output": [],
+                    }}),
+                    encrypted_failure(),
+                ])
+                .header("x-request-id", "req_safe")
+            } else {
+                Reply::json(json!({"error": {
+                    "code": "user_model_rate_limited", "message": "Wait.",
+                }}))
+                .status(429)
+                .header("Retry-After", wait)
+            }
+        })
+        .await;
+        backend.set_encrypted_state_recovery(true);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = tokio::spawn(crate::server::serve(
+            listener,
+            backend.clone(),
+            crate::server::ServerOptions::default(),
+            shutdown.clone(),
+        ));
+        let mut payload = encrypted_input();
+        payload["stream"] = json!(true);
+        let reply = transport::client(true)
+            .unwrap()
+            .post(endpoint)
+            .timeout(Duration::from_secs(2))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 429);
+        let header = reply.headers().get("Retry-After");
+        assert_eq!(
+            header.map(|value| value.to_str().unwrap()),
+            kept.then_some(wait)
+        );
+        let error = reply.json::<Value>().await.unwrap();
+        assert_eq!(error["error"]["type"], "rate_limit_error");
+        assert_eq!(error["error"]["code"], "rate_limit_exceeded");
+        assert_eq!(error["error"]["message"], reason);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            backend.health()["response_failures"][0]["recovery"],
+            "failed"
+        );
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
     }
 }
 

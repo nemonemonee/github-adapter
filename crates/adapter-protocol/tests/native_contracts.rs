@@ -935,8 +935,30 @@ fn codex_is_not_left_to_sit_out_a_long_wait_named_in_the_text() {
     for (message, code) in [
         ("Rate limit reached.", "rate_limit_exceeded"),
         ("Please try again in 1.5s.", "rate_limit_exceeded"),
+        ("Try again in 500µs.", "rate_limit_exceeded"),
+        ("Try again in 500ms.", "rate_limit_exceeded"),
+        ("Try again in 60000ms.", "rate_limit_exceeded"),
+        ("Try again in 61000ms.", "rate_limited"),
+        ("Try again in 45 seconds.", "rate_limit_exceeded"),
         ("Try again in 60 seconds.", "rate_limit_exceeded"),
+        ("Try again in 90 seconds.", "rate_limited"),
+        ("Try again in 60.", "rate_limit_exceeded"),
+        ("Try again in 61.", "rate_limited"),
+        ("Try again in 1m.", "rate_limit_exceeded"),
+        ("Try again in 1m0s.", "rate_limit_exceeded"),
+        ("Try again in 1m1s.", "rate_limited"),
+        ("Try again in 60.5s.", "rate_limited"),
+        ("Try again in 1.5 minutes.", "rate_limited"),
+        ("Try again in 5 minutes.", "rate_limited"),
+        ("Please try again in 2m30s.", "rate_limited"),
+        ("Try again in 1 hour.", "rate_limited"),
+        ("Try again in 1h5m.", "rate_limited"),
+        ("Try again in 1 day.", "rate_limited"),
         ("Try again in 1800 seconds.", "rate_limited"),
+        (
+            "Try again in 999999999999999999999999999 seconds.",
+            "rate_limited",
+        ),
     ] {
         let failure = json!({"type": "error", "code": "rate_limit_exceeded", "message": message});
         let error = assert_status(NativeStream::new().push(event(failure)), 502);

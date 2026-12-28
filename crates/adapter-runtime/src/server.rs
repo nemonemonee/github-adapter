@@ -222,7 +222,7 @@ fn error_response(mut error: AdapterError, anthropic: bool) -> Response {
     if error.status == 502
         && matches!(
             error.code.as_str(),
-            "context_length_exceeded" | "insufficient_quota" | "invalid_prompt"
+            "context_length_exceeded" | "insufficient_quota" | "invalid_prompt" | "rate_limited"
         )
     {
         error.status = 400;
@@ -523,7 +523,12 @@ async fn dispatch(State(state): State<ServerState>, request: Request<Body>) -> R
             {
                 // The upstream accepted this request. Codex repeats an HTTP error
                 // far more often than a failed response, whatever the reason.
-                Err(error) if endpoint != Endpoint::Responses => {
+                // A 4xx here came from an unaccepted recovery retry or local
+                // cancellation before any SSE headers were sent.
+                Err(error)
+                    if endpoint != Endpoint::Responses || matches!(error.status, 400..=499) =>
+                {
+                    let error = state.backend.end_long_wait(error, anthropic);
                     return error_response(error, anthropic);
                 }
                 first => first,
