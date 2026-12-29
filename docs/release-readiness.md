@@ -35,18 +35,20 @@ provide preview packages after successful runs.
 
 ## Live checks
 
-On one Windows ARM64 computer, on 2026-12-26 and 2026-12-27 (prior to the
-2026-12-28 review fixes):
+On one Windows ARM64 computer. The first round ran on 2026-12-26 and 2026-12-27,
+before the 2026-12-28 review fixes. The second ran on 2026-12-29, on a local build
+with the same Windows source as `v0.2.0-preview`:
 
 | Check | Result |
 |---|---|
-| Update from 0.1.2, starts from the shortcut (one of them on a fully loaded computer), Quit, and a killed desktop host | Codex settings back byte for byte each time |
+| Starts from the shortcut, a second click during a start, and Quit | Codex settings back byte for byte each time |
+| First round only: update from 0.1.2, a start on a fully loaded computer, and a killed desktop host | Codex settings back byte for byte each time |
 | GitHub: model list, Codex 0.180 and Claude Code 2.1.220 with a tool call, a follow-up and a picture, compaction, a prompt over the limit | Passed |
 | The same through an MAI proxy | Passed |
 | Freehand 0.1.6, a cold start and a relaunch: its own `check`, a tool call, a model switch within a session | Passed |
 
-Still open there: a live re-check on the final pre-release tip, sign-in and
-logout, and sleep and resume. No live check has run on Windows x64 or on a Mac.
+Still open there: sign-in and logout, and sleep and resume. No live check has run
+on Windows x64 or on a Mac.
 
 ## Before a stable release
 
